@@ -758,8 +758,6 @@ export default function HomePage() {
     switch (widgetKey) {
       case "treasury": {
         const isPositiveVar = monthNetVariationCents >= 0;
-        const instKeys = Object.keys(accountsByInstitution).sort();
-        const hasMultipleInsts = instKeys.length > 1 || (instKeys.length === 1 && instKeys[0] !== "Manual");
         
         return (
           <PixelCard key="treasury" variant="hero" padding="md" className="space-y-3">
