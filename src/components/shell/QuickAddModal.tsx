@@ -288,7 +288,12 @@ export function QuickAddModal({ open, onClose, defaultKind = "expense" }: QuickA
               onChange={(e) => setAccountId(e.target.value)}
               options={
                 state.accounts.length > 0
-                  ? state.accounts.map((a) => ({ value: a.id, label: a.name }))
+                  ? state.accounts
+                      .filter((a) => !a.is_archived)
+                      .map((a) => ({
+                        value: a.id,
+                        label: `${a.name} (${a.institution_name})`,
+                      }))
                   : [{ value: "", label: "Sem conta" }]
               }
             />

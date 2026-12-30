@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { createClient } from "@/lib/supabase/client";
@@ -183,7 +184,11 @@ interface FinanceContextValue {
     institution_name: string;
     external_item_id?: string | null;
   }) => Promise<BankConnection>;
-  syncBankConnection: (connectionId: string) => Promise<number>;
+  syncBankConnection: (
+    connectionId: string,
+    options?: { silent?: boolean }
+  ) => Promise<number>;
+  syncAllBankConnections: (options?: { silent?: boolean }) => Promise<number>;
   disconnectBank: (connectionId: string) => Promise<void>;
   // Gamification shop
   buyStreakShield: () => Promise<boolean>;
@@ -223,6 +228,20 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<FinanceState>(() => buildDemoFinanceState());
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+
+  // Always keep a synchronous reference to the latest state so sequential
+  // multi-bank syncs never operate on stale data.
+  const stateRef = useRef<FinanceState>(state);
+  stateRef.current = state;
+  const applyState = useCallback(
+    (updater: (prev: FinanceState) => FinanceState): FinanceState => {
+      const next = updater(stateRef.current);
+      stateRef.current = next;
+      setState(next);
+      return next;
+    },
+    []
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -1607,17 +1626,17 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         is_archived: false,
       };
 
-      setState((prev) => {
-        const next: FinanceState = {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
           ...prev,
           bankConnections: [conn, ...prev.bankConnections],
           accounts: [...prev.accounts, linkedAccount],
         };
-        persistDemoIfNeeded(next);
-        return next;
+        persistDemoIfNeeded(merged);
+        return merged;
       });
 
-      if (!state.isDemo) {
+      if (!next.isDemo) {
         const supabase = createClient();
         await supabase.from("bank_connections").insert(conn);
         await supabase.from("accounts").insert(linkedAccount);
@@ -1626,34 +1645,50 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       await awardXpAndCoins("connect_bank", 25, 15, `${conn.institution_name} conectado!`);
       return conn;
     },
-    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo, state.userId]
+    [applyState, awardXpAndCoins, persistDemoIfNeeded]
   );
 
   const syncBankConnection = useCallback(
-    async (connectionId: string): Promise<number> => {
-      const conn = state.bankConnections.find((c) => c.id === connectionId);
+    async (connectionId: string, options?: { silent?: boolean }): Promise<number> => {
+      const conn = stateRef.current.bankConnections.find((c) => c.id === connectionId);
       if (!conn) return 0;
 
-      const linkedAcc = state.accounts.find((a) => a.bank_connection_id === connectionId) ?? state.accounts[0];
-      if (!linkedAcc) return 0;
+      let response: Response;
+      try {
+        response = await fetch("/api/open-finance/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: conn.provider,
+            externalItemId: conn.external_item_id,
+            institutionName: conn.institution_name,
+          }),
+        });
+      } catch {
+        if (!options?.silent) {
+          pushToast({ message: "Falha de conexão ao sincronizar o banco.", variant: "warning" });
+        }
+        return 0;
+      }
 
-      const response = await fetch("/api/open-finance/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider: conn.provider,
-          externalItemId: conn.external_item_id,
-          institutionName: conn.institution_name,
-        }),
-      });
-
-      let importedCount = 0;
       if (!response.ok) {
         const errBody = (await response.json().catch(() => ({}))) as { error?: string };
-        pushToast({
-          message: errBody.error ?? "Erro ao sincronizar com a Pluggy.",
-          variant: "warning",
-        });
+        if (!options?.silent) {
+          pushToast({
+            message: errBody.error ?? "Erro ao sincronizar com a Pluggy.",
+            variant: "warning",
+          });
+        } else if (!stateRef.current.isDemo) {
+          // Keep the connection flagged but don't interrupt the user on silent auto-sync.
+          applyState((prev) => ({
+            ...prev,
+            bankConnections: prev.bankConnections.map((c) =>
+              c.id === connectionId
+                ? { ...c, status: "error" as const, error_message: errBody.error ?? "Erro ao sincronizar." }
+                : c
+            ),
+          }));
+        }
         return 0;
       }
 
@@ -1675,6 +1710,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }>;
         transactions?: Array<{
           externalId: string;
+          externalAccountId?: string;
           description: string;
           amountCents: number;
           type: "income" | "expense";
@@ -1682,117 +1718,267 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }>;
       };
 
-      // Update linked account balance(s) from real Pluggy accounts
-      if (data.accounts?.length) {
-        const primaryRealAcc = data.accounts[0];
-        setState((prev) => {
-          const nextAccounts = prev.accounts.map((a) =>
-            a.id === linkedAcc.id
-              ? {
-                  ...a,
-                  name: primaryRealAcc.name || a.name,
-                  balance_cents: primaryRealAcc.balanceCents,
-                  external_account_id: primaryRealAcc.externalId,
-                }
-              : a
-          );
-          const next = { ...prev, accounts: nextAccounts };
-          persistDemoIfNeeded(next);
-          return next;
-        });
-        if (!state.isDemo) {
-          const supabase = createClient();
-          await supabase
-            .from("accounts")
-            .update({
-              name: primaryRealAcc.name || linkedAcc.name,
-              balance_cents: primaryRealAcc.balanceCents,
-              external_account_id: primaryRealAcc.externalId,
-            })
-            .eq("id", linkedAcc.id);
-        }
-      }
-
-      // Auto-register Open Finance credit cards discovered via Pluggy
-      if (data.cards?.length) {
-        const existingKeys = new Set(
-          state.cards.map((c) => `${c.bank_name.toLowerCase()}::${c.last_four}`)
-        );
-        const newCards: CreditCard[] = data.cards
-          .filter((c) => !existingKeys.has(`${c.bankName.toLowerCase()}::${c.lastFour}`))
-          .map((c) => ({
-            id: makeId("card"),
-            user_id: state.userId,
-            account_id: linkedAcc.id,
-            name: c.name,
-            bank_name: c.bankName,
-            last_four: c.lastFour,
-            credit_limit_cents: c.creditLimitCents,
-            closing_day: c.closingDay,
-            due_day: c.dueDay,
-            color: "#7C3AED",
-            sprite: "card",
-            is_open_finance: true,
-            is_archived: false,
-          }));
-
-        if (newCards.length > 0) {
-          setState((prev) => {
-            const next = { ...prev, cards: [...prev.cards, ...newCards] };
-            persistDemoIfNeeded(next);
-            return next;
-          });
-          if (!state.isDemo) {
-            const supabase = createClient();
-            await supabase.from("cards").insert(newCards);
-          }
-          pushToast({
-            message: `${newCards.length} cartão(ões) importado(s) via Open Finance!`,
-            variant: "chest",
-          });
-        }
-      }
-
-      if (data.transactions?.length) {
-        importedCount = await importBankTransactions(linkedAcc.id, data.transactions, "open_finance");
-      }
-
       const nowIso = new Date().toISOString();
-      setState((prev) => {
-        const next = {
+      const current = stateRef.current;
+
+      // Working copy of accounts so every account returned by the connection is
+      // registered/updated individually (not just the first one).
+      const workingAccounts = [...current.accounts];
+      const accountsToPersist = new Map<string, Account>();
+      const accountIdByExternalId = new Map<string, string>();
+      const connAccounts = workingAccounts.filter(
+        (a) => a.bank_connection_id === connectionId && !a.is_archived
+      );
+      const isPlaceholderAccount = (a: Account): boolean =>
+        !a.external_account_id ||
+        a.external_account_id.startsWith("ext-") ||
+        a.name.startsWith("Conta ");
+
+      for (let index = 0; index < (data.accounts?.length ?? 0); index++) {
+        const real = data.accounts![index];
+        let match =
+          workingAccounts.find(
+            (a) => a.bank_connection_id === connectionId && a.external_account_id === real.externalId
+          ) ??
+          workingAccounts.find(
+            (a) =>
+              a.bank_connection_id === connectionId &&
+              !accountIdByExternalId.has(a.external_account_id ?? "") &&
+              isPlaceholderAccount(a)
+          ) ??
+          (index === 0 ? connAccounts[0] : undefined);
+
+        const mappedType: Account["type"] =
+          real.type === "savings"
+            ? "savings"
+            : real.type === "investment"
+              ? "investment"
+              : "checking";
+
+        if (match) {
+          const updated: Account = {
+            ...match,
+            name: real.name || match.name,
+            institution_name: conn.institution_name || match.institution_name,
+            type: mappedType,
+            balance_cents: real.balanceCents,
+            external_account_id: real.externalId,
+            is_archived: false,
+          };
+          const idx = workingAccounts.findIndex((a) => a.id === match!.id);
+          if (idx >= 0) workingAccounts[idx] = updated;
+          accountsToPersist.set(updated.id, updated);
+          accountIdByExternalId.set(real.externalId, updated.id);
+        } else {
+          const created: Account = {
+            id: makeId("acc"),
+            user_id: current.userId,
+            bank_connection_id: connectionId,
+            external_account_id: real.externalId,
+            name: real.name || `Conta ${conn.institution_name}`,
+            institution_name: conn.institution_name,
+            type: mappedType,
+            balance_cents: real.balanceCents,
+            color: "#6366F1",
+            sprite: "bank",
+            is_archived: false,
+          };
+          workingAccounts.push(created);
+          accountsToPersist.set(created.id, created);
+          accountIdByExternalId.set(real.externalId, created.id);
+        }
+      }
+
+      let fallbackAccountId: string | null =
+        accountIdByExternalId.values().next().value ?? connAccounts[0]?.id ?? null;
+
+      const hasLinkedData =
+        (data.transactions?.length ?? 0) > 0 || (data.cards?.length ?? 0) > 0;
+      if (!fallbackAccountId && hasLinkedData) {
+        const baseAccount: Account = {
+          id: makeId("acc"),
+          user_id: current.userId,
+          bank_connection_id: connectionId,
+          external_account_id: null,
+          name: `Conta ${conn.institution_name}`,
+          institution_name: conn.institution_name,
+          type: "checking",
+          balance_cents: 0,
+          color: "#6366F1",
+          sprite: "bank",
+          is_archived: false,
+        };
+        workingAccounts.push(baseAccount);
+        accountsToPersist.set(baseAccount.id, baseAccount);
+        fallbackAccountId = baseAccount.id;
+      }
+
+      // Auto-register Open Finance credit cards discovered via Pluggy,
+      // linking each card to its matching account.
+      const existingCardKeys = new Set(
+        current.cards.map((c) => `${c.bank_name.toLowerCase()}::${c.last_four}`)
+      );
+      const newCards: CreditCard[] = [];
+      for (const c of data.cards ?? []) {
+        const key = `${c.bankName.toLowerCase()}::${c.lastFour}`;
+        if (existingCardKeys.has(key)) continue;
+        existingCardKeys.add(key);
+        newCards.push({
+          id: makeId("card"),
+          user_id: current.userId,
+          account_id:
+            accountIdByExternalId.get(c.externalAccountId) ?? fallbackAccountId ?? null,
+          name: c.name,
+          bank_name: c.bankName,
+          last_four: c.lastFour,
+          credit_limit_cents: c.creditLimitCents,
+          closing_day: c.closingDay,
+          due_day: c.dueDay,
+          color: "#7C3AED",
+          sprite: "card",
+          is_open_finance: true,
+          is_archived: false,
+        });
+      }
+
+      // Import all transactions at once, mapped to the correct account.
+      const existingExtIds = new Set(
+        current.transactions
+          .map((t) => t.external_transaction_id)
+          .filter((id): id is string => Boolean(id))
+      );
+      const rulesForMatcher = current.labelRules.map((r) => ({
+        matchPattern: r.match_pattern,
+        matchType: r.match_type,
+        targetLabel: r.target_label,
+        categoryId: r.category_id,
+        isActive: r.is_active,
+      }));
+      const fallbackTxAccountId =
+        fallbackAccountId ?? workingAccounts.find((a) => !a.is_archived)?.id ?? null;
+      const newTxs: Transaction[] = [];
+      for (const item of data.transactions ?? []) {
+        if (existingExtIds.has(item.externalId)) continue;
+        existingExtIds.add(item.externalId);
+        const matched = applyLabelRules(item.description, rulesForMatcher);
+        const txAccountId =
+          (item.externalAccountId && accountIdByExternalId.get(item.externalAccountId)) ||
+          fallbackTxAccountId;
+        newTxs.push({
+          id: makeId("tx"),
+          user_id: current.userId,
+          account_id: txAccountId,
+          category_id: matched?.categoryId ?? null,
+          external_transaction_id: item.externalId,
+          source: "open_finance",
+          bank_description: item.description,
+          user_label: matched?.userLabel ?? null,
+          amount_cents: Math.abs(Math.round(item.amountCents)),
+          type: item.type,
+          occurred_on: item.occurredOn,
+          notes: null,
+          tags: [],
+          receipt_path: null,
+          parent_transaction_id: null,
+          transfer_pair_id: null,
+          is_labeled: Boolean(matched?.userLabel),
+        });
+      }
+
+      const next = applyState((prev) => {
+        const accountsById = new Map(prev.accounts.map((a) => [a.id, a]));
+        accountsToPersist.forEach((acc, id) => accountsById.set(id, acc));
+        const merged: FinanceState = {
           ...prev,
+          accounts: Array.from(accountsById.values()),
+          cards: newCards.length > 0 ? [...prev.cards, ...newCards] : prev.cards,
+          transactions: newTxs.length > 0 ? [...newTxs, ...prev.transactions] : prev.transactions,
           bankConnections: prev.bankConnections.map((c) =>
-            c.id === connectionId ? { ...c, last_synced_at: nowIso, status: "connected" as const } : c
+            c.id === connectionId
+              ? { ...c, last_synced_at: nowIso, status: "connected" as const, error_message: null }
+              : c
           ),
         };
-        persistDemoIfNeeded(next);
-        return next;
+        persistDemoIfNeeded(merged);
+        return merged;
       });
 
-      if (!state.isDemo) {
+      if (!next.isDemo) {
         const supabase = createClient();
+        const changedAccounts = Array.from(accountsToPersist.values());
+        if (changedAccounts.length > 0) {
+          await supabase.from("accounts").upsert(changedAccounts);
+        }
+        if (newCards.length > 0) {
+          await supabase.from("cards").insert(newCards);
+        }
+        if (newTxs.length > 0) {
+          await supabase.from("transactions").insert(newTxs);
+        }
         await supabase
           .from("bank_connections")
-          .update({ last_synced_at: nowIso, status: "connected" })
+          .update({ last_synced_at: nowIso, status: "connected", error_message: null })
           .eq("id", connectionId);
       }
 
-      if (importedCount === 0) {
+      if (newCards.length > 0 && !options?.silent) {
+        pushToast({
+          message: `${newCards.length} cartão(ões) importado(s) via Open Finance!`,
+          variant: "chest",
+        });
+      }
+      if (newTxs.length > 0) {
+        await awardXpAndCoins(
+          "import_transactions",
+          15,
+          10,
+          options?.silent ? undefined : `${newTxs.length} transações importadas!`
+        );
+      } else if (!options?.silent) {
         pushToast({ message: `${conn.institution_name} já está atualizado!`, variant: "info" });
       }
-      return importedCount;
+      return newTxs.length;
     },
-    [
-      importBankTransactions,
-      persistDemoIfNeeded,
-      pushToast,
-      state.accounts,
-      state.bankConnections,
-      state.cards,
-      state.isDemo,
-      state.userId,
-    ]
+    [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
   );
+
+  const syncAllBankConnections = useCallback(
+    async (options?: { silent?: boolean }): Promise<number> => {
+      const connections = [...stateRef.current.bankConnections];
+      if (connections.length === 0) return 0;
+      let total = 0;
+      for (const conn of connections) {
+        total += await syncBankConnection(conn.id, { silent: true });
+      }
+      if (!options?.silent) {
+        pushToast({
+          message:
+            total > 0
+              ? `${connections.length} banco(s) sincronizado(s) — ${total} nova(s) transação(ões)!`
+              : "Todos os bancos conectados já estão atualizados!",
+          variant: total > 0 ? "chest" : "info",
+        });
+      }
+      return total;
+    },
+    [pushToast, syncBankConnection]
+  );
+
+  // Automatically sync all real (Pluggy/MeuPluggy) connections once after load,
+  // so every connected bank shows up together without manual per-bank sync.
+  const autoSyncDoneRef = useRef(false);
+  useEffect(() => {
+    if (loading || autoSyncDoneRef.current) return;
+    autoSyncDoneRef.current = true;
+    const realConns = stateRef.current.bankConnections.filter(
+      (c) =>
+        (c.provider === "pluggy" || c.provider === "meupluggy") &&
+        Boolean(c.external_item_id)
+    );
+    if (realConns.length > 0) {
+      void syncAllBankConnections({ silent: true });
+    }
+  }, [loading, syncAllBankConnections]);
 
   const disconnectBank = useCallback(
     async (connectionId: string) => {
@@ -2059,6 +2245,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteAccount,
       addBankConnection,
       syncBankConnection,
+      syncAllBankConnections,
       disconnectBank,
       buyStreakShield,
       buyCosmeticItem,
@@ -2107,6 +2294,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteAccount,
       addBankConnection,
       syncBankConnection,
+      syncAllBankConnections,
       disconnectBank,
       buyStreakShield,
       buyCosmeticItem,

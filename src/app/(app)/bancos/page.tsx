@@ -111,6 +111,7 @@ export default function BancosPage() {
     state,
     addBankConnection,
     syncBankConnection,
+    syncAllBankConnections,
     disconnectBank,
     addAccount,
     deleteAccount,
@@ -239,6 +240,7 @@ export default function BancosPage() {
 
   // Bank syncing state
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+  const [syncingAll, setSyncingAll] = useState(false);
 
   // Connect bank modal
   const [connectModalOpen, setConnectModalOpen] = useState(false);
@@ -343,6 +345,15 @@ export default function BancosPage() {
     }
   };
 
+  const handleSyncAllBanks = async () => {
+    setSyncingAll(true);
+    try {
+      await syncAllBankConnections();
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
   const handleConnectBank = async (e: React.FormEvent) => {
     e.preventDefault();
     const institution = (customBankName.trim() || selectedBank).trim();
@@ -350,7 +361,7 @@ export default function BancosPage() {
 
     setConnectingBank(true);
     try {
-      await addBankConnection({
+      const conn = await addBankConnection({
         provider: providerMode,
         institution_name: institution,
         external_item_id:
@@ -361,6 +372,8 @@ export default function BancosPage() {
       setConnectModalOpen(false);
       setCustomBankName("");
       setPluggyItemId("");
+      // Immediately sync the newly connected bank (all accounts/cards at once)
+      void syncBankConnection(conn.id);
     } finally {
       setConnectingBank(false);
     }
@@ -614,14 +627,27 @@ export default function BancosPage() {
               Bancos Conectados ({state.bankConnections.length})
             </h2>
           </div>
-          <PixelButton
-            size="sm"
-            variant="primary"
-            icon="plus"
-            onClick={() => setConnectModalOpen(true)}
-          >
-            Conectar Novo
-          </PixelButton>
+          <div className="flex flex-wrap items-center gap-2 justify-end">
+            {state.bankConnections.length > 1 && (
+              <PixelButton
+                size="sm"
+                variant="secondary"
+                icon="refresh"
+                loading={syncingAll}
+                onClick={() => void handleSyncAllBanks()}
+              >
+                Sincronizar Todos
+              </PixelButton>
+            )}
+            <PixelButton
+              size="sm"
+              variant="primary"
+              icon="plus"
+              onClick={() => setConnectModalOpen(true)}
+            >
+              Conectar Novo
+            </PixelButton>
+          </div>
         </div>
 
         {state.bankConnections.length === 0 ? (
