@@ -17,7 +17,7 @@ import {
 } from "@/lib/domain/theme";
 import { playRetroSfx, type RetroSfxType } from "@/lib/audio/retro-sfx";
 
-const THEME_STORAGE_KEY = "financee_theme_v1";
+const THEME_STORAGE_KEY = "financee_theme_v2";
 const DEFAULT_PRESET = PRESET_THEMES[0];
 
 interface StoredThemePayload {

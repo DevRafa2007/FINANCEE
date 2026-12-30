@@ -143,12 +143,31 @@ export default function HomePage() {
     [activeWidgets]
   );
 
-  // Core financial metrics
+  // Core financial metrics - balances grouped by institution
   const totalBalanceCents = useMemo(
     () =>
       state.accounts
         .filter((a) => !a.is_archived)
         .reduce((acc, item) => acc + item.balance_cents, 0),
+    [state.accounts]
+  );
+
+  // Group accounts by institution for separate display
+  const accountsByInstitution = useMemo(
+    () => {
+      const groups: Record<string, { institution_name: string; accounts: Account[]; totalCents: number }> = {};
+      state.accounts
+        .filter((a) => !a.is_archived)
+        .forEach((a) => {
+          const inst = a.institution_name || "Manual";
+          if (!groups[inst]) {
+            groups[inst] = { institution_name: inst, accounts: [], totalCents: 0 };
+          }
+          groups[inst].accounts.push(a);
+          groups[inst].totalCents += a.balance_cents;
+        });
+      return groups;
+    },
     [state.accounts]
   );
 
@@ -739,6 +758,9 @@ export default function HomePage() {
     switch (widgetKey) {
       case "treasury": {
         const isPositiveVar = monthNetVariationCents >= 0;
+        const instKeys = Object.keys(accountsByInstitution).sort();
+        const hasMultipleInsts = instKeys.length > 1 || (instKeys.length === 1 && instKeys[0] !== "Manual");
+        
         return (
           <PixelCard key="treasury" variant="hero" padding="md" className="space-y-3">
             <div className="flex items-start justify-between gap-2">
@@ -782,6 +804,31 @@ export default function HomePage() {
                 </span>
               </div>
             </div>
+
+            {/* Institution breakdown */}
+            {Object.keys(accountsByInstitution).length > 0 && (
+              <div className="space-y-2 text-xs">
+                {instKeys.map((instKey) => {
+                  const inst = accountsByInstitution[instKey];
+                  const isPositive = inst.totalCents >= 0;
+                  return (
+                    <div key={instKey} className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <PixelIcon name="bank" size={12} color={instKey === "Manual" ? "#22C55E" : instKey === "Nubank" ? "#8B5CF6" : "#F97316"} />
+                        <span className="font-bold truncate">
+                          {inst.institution_name}
+                        </span>
+                      </div>
+                      <div>
+                        <PixelBadge variant={isPositive ? "income" : "expense}">
+                          {formatBRL(inst.totalCents)}
+                        </PixelBadge>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div
               className="p-2"

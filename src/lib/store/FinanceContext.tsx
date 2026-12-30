@@ -44,7 +44,7 @@ import type {
   WidgetKey,
 } from "@/types/finance";
 
-const DEMO_STORAGE_KEY = "financee_demo_state_v1";
+const DEMO_STORAGE_KEY = "financee_demo_state_v2";
 
 export interface ToastNotice {
   id: string;

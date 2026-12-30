@@ -53,7 +53,6 @@ export function PixelModal({
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    dialogRef.current?.focus();
 
     return () => {
       document.body.style.overflow = previousOverflow;
