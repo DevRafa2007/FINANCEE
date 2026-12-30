@@ -1,0 +1,1238 @@
+"use client";
+
+import React, { useMemo, useRef, useState } from "react";
+import { useFinance } from "@/lib/store/FinanceContext";
+import { useTheme } from "@/components/theme/ThemeProvider";
+import { formatBRL, parseBRLToCents } from "@/lib/domain/money";
+import {
+  applyLabelRules,
+  parseCSV,
+  parseOFX,
+  type ParsedBankTransaction,
+} from "@/lib/domain/ofx-csv";
+import { PixelCard } from "@/components/pixel/PixelCard";
+import { PixelButton } from "@/components/pixel/PixelButton";
+import { PixelBadge } from "@/components/pixel/PixelBadge";
+import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
+import { PixelModal } from "@/components/pixel/PixelModal";
+import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
+import type { AccountType, BankConnection } from "@/types/finance";
+
+const BRAZILIAN_BANKS: ReadonlyArray<{ name: string; color: string }> = [
+  { name: "Nubank", color: "#8B5CF6" },
+  { name: "Banco Inter", color: "#F97316" },
+  { name: "Itaú", color: "#EA580C" },
+  { name: "Bradesco", color: "#DC2626" },
+  { name: "Santander", color: "#B91C1C" },
+  { name: "C6 Bank", color: "#1F2937" },
+  { name: "BTG Pactual", color: "#1D4ED8" },
+  { name: "Mercado Pago", color: "#0284C7" },
+  { name: "Banco do Brasil", color: "#EAB308" },
+  { name: "Caixa Econômica", color: "#2563EB" },
+  { name: "XP Investimentos", color: "#111827" },
+  { name: "PicPay", color: "#16A34A" },
+];
+
+const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
+  checking: "Conta Corrente",
+  savings: "Poupança",
+  investment: "Investimentos / Caixinha",
+  cash: "Carteira / Dinheiro",
+  credit_card: "Cartão de Crédito",
+};
+
+const ACCOUNT_TYPE_ICONS: Record<AccountType, PixelIconName> = {
+  checking: "bank",
+  savings: "chest",
+  investment: "gem",
+  cash: "wallet",
+  credit_card: "card",
+};
+
+const ACCOUNT_COLORS = [
+  "#8B5CF6",
+  "#F97316",
+  "#15803D",
+  "#0284C7",
+  "#EC4899",
+  "#EAB308",
+  "#DC2626",
+  "#111827",
+];
+
+function formatSyncTime(iso: string | null): string {
+  if (!iso) return "Nunca sincronizado";
+  try {
+    return new Intl.DateTimeFormat("pt-BR", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(iso));
+  } catch {
+    return "Recente";
+  }
+}
+
+function getConnectionStatusBadge(status: BankConnection["status"]): {
+  label: string;
+  variant: "income" | "warning" | "expense" | "muted";
+} {
+  switch (status) {
+    case "connected":
+      return { label: "Conectado", variant: "income" };
+    case "syncing":
+      return { label: "Sincronizando", variant: "warning" };
+    case "consent_expiring":
+      return { label: "Consentimento expirando", variant: "warning" };
+    case "error":
+      return { label: "Erro de conexão", variant: "expense" };
+    case "disconnected":
+    default:
+      return { label: "Desconectado", variant: "muted" };
+  }
+}
+
+function getProviderLabel(provider: BankConnection["provider"]): string {
+  switch (provider) {
+    case "meupluggy":
+      return "MeuPluggy";
+    case "pluggy":
+      return "Pluggy";
+    case "sandbox":
+      return "Sandbox Grátis";
+    default:
+      return "Manual";
+  }
+}
+
+export default function BancosPage() {
+  const {
+    state,
+    addBankConnection,
+    syncBankConnection,
+    disconnectBank,
+    addAccount,
+    deleteAccount,
+    importBankTransactions,
+    pushToast,
+  } = useFinance();
+  const { playSfx } = useTheme();
+
+  const hide = state.profile.privacy_mode;
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Per-user Pluggy Passport credentials (encrypted AES-256-GCM in Supabase, zero code for end users!)
+  const [credsStatus, setCredsStatus] = useState<{
+    loaded: boolean;
+    hasPersonalCredentials: boolean;
+    hasGlobalServerPluggy: boolean;
+    clientIdMasked: string | null;
+  }>({
+    loaded: false,
+    hasPersonalCredentials: false,
+    hasGlobalServerPluggy: false,
+    clientIdMasked: null,
+  });
+  const [credsModalOpen, setCredsModalOpen] = useState(false);
+  const [inputClientId, setInputClientId] = useState("");
+  const [inputClientSecret, setInputClientSecret] = useState("");
+  const [savingCreds, setSavingCreds] = useState(false);
+  const [credsError, setCredsError] = useState("");
+
+  React.useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetch("/api/open-finance/credentials");
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          hasPersonalCredentials?: boolean;
+          hasGlobalServerPluggy?: boolean;
+          clientIdMasked?: string | null;
+        };
+        if (active) {
+          setCredsStatus({
+            loaded: true,
+            hasPersonalCredentials: Boolean(data.hasPersonalCredentials),
+            hasGlobalServerPluggy: Boolean(data.hasGlobalServerPluggy),
+            clientIdMasked: data.clientIdMasked ?? null,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [state.userId]);
+
+  const handleSavePersonalCreds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCredsError("");
+    if (!inputClientId.trim() || !inputClientSecret.trim()) {
+      setCredsError("Preencha o Client ID e o Client Secret.");
+      return;
+    }
+    setSavingCreds(true);
+    try {
+      const res = await fetch("/api/open-finance/credentials", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: inputClientId.trim(),
+          clientSecret: inputClientSecret.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        saved?: boolean;
+        clientIdMasked?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setCredsError(data.error ?? "Erro ao validar chaves na Pluggy.");
+        playSfx("error");
+        return;
+      }
+      setCredsStatus((prev) => ({
+        ...prev,
+        loaded: true,
+        hasPersonalCredentials: true,
+        clientIdMasked: data.clientIdMasked ?? "••••",
+      }));
+      setInputClientId("");
+      setInputClientSecret("");
+      setCredsModalOpen(false);
+      playSfx("chest");
+      pushToast({
+        message: data.message ?? "Pluggy Passport conectado à sua conta!",
+        variant: "chest",
+      });
+    } catch {
+      setCredsError("Falha de rede ao salvar credenciais.");
+    } finally {
+      setSavingCreds(false);
+    }
+  };
+
+  const handleRemovePersonalCreds = async () => {
+    const res = await fetch("/api/open-finance/credentials", { method: "DELETE" });
+    if (res.ok) {
+      setCredsStatus((prev) => ({
+        ...prev,
+        hasPersonalCredentials: false,
+        clientIdMasked: null,
+      }));
+      pushToast({ message: "Chaves Pluggy removidas da sua conta.", variant: "info" });
+    }
+  };
+
+  // Pluggy status check
+  const [pluggyStatus, setPluggyStatus] = useState<{
+    checked: boolean;
+    loading: boolean;
+    mode?: "sandbox" | "pluggy";
+    message?: string;
+  }>({ checked: false, loading: false });
+
+  // Bank syncing state
+  const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+
+  // Connect bank modal
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [selectedBank, setSelectedBank] = useState("Nubank");
+  const [customBankName, setCustomBankName] = useState("");
+  const [providerMode, setProviderMode] = useState<"sandbox" | "meupluggy">("sandbox");
+  const [pluggyItemId, setPluggyItemId] = useState("");
+  const [connectingBank, setConnectingBank] = useState(false);
+
+  // Manual account modal
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accName, setAccName] = useState("");
+  const [accInstitution, setAccInstitution] = useState("");
+  const [accType, setAccType] = useState<AccountType>("checking");
+  const [accBalanceStr, setAccBalanceStr] = useState("");
+  const [accColor, setAccColor] = useState("#8B5CF6");
+
+  // OFX/CSV Importer state
+  const [importAccountId, setImportAccountId] = useState<string>(
+    state.accounts[0]?.id ?? ""
+  );
+  const [importFileName, setImportFileName] = useState<string>("");
+  const [parsedTxs, setParsedTxs] = useState<ParsedBankTransaction[]>([]);
+  const [importError, setImportError] = useState<string>("");
+  const [importingFile, setImportingFile] = useState(false);
+
+  const effectiveImportAccountId =
+    importAccountId && state.accounts.some((a) => a.id === importAccountId)
+      ? importAccountId
+      : (state.accounts[0]?.id ?? "");
+
+  const totalNetWorthCents = useMemo(
+    () => state.accounts.reduce((sum, acc) => sum + acc.balance_cents, 0),
+    [state.accounts]
+  );
+
+  const activeRules = useMemo(
+    () =>
+      state.labelRules.map((r) => ({
+        matchPattern: r.match_pattern,
+        matchType: r.match_type,
+        targetLabel: r.target_label,
+        categoryId: r.category_id,
+        isActive: r.is_active,
+      })),
+    [state.labelRules]
+  );
+
+  const categoryMap = useMemo(
+    () => new Map(state.categories.map((c) => [c.id, c])),
+    [state.categories]
+  );
+
+  const handleCheckPluggy = async () => {
+    setPluggyStatus({ checked: false, loading: true });
+    try {
+      const res = await fetch("/api/open-finance/connect-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as {
+        mode?: "sandbox" | "pluggy";
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setPluggyStatus({
+          checked: true,
+          loading: false,
+          mode: "sandbox",
+          message: data.error ?? "Não foi possível validar o MeuPluggy agora.",
+        });
+        return;
+      }
+      setPluggyStatus({
+        checked: true,
+        loading: false,
+        mode: data.mode ?? "sandbox",
+        message:
+          data.mode === "pluggy"
+            ? "Pluggy / MeuPluggy configurado e pronto para conectar bancos reais!"
+            : (data.message ??
+              "Chaves PLUGGY_CLIENT_ID e PLUGGY_CLIENT_SECRET ainda não configuradas."),
+      });
+    } catch {
+      setPluggyStatus({
+        checked: true,
+        loading: false,
+        mode: "sandbox",
+        message: "Erro ao consultar /api/open-finance/connect-token.",
+      });
+    }
+  };
+
+  const handleSyncBank = async (connectionId: string) => {
+    setSyncingIds((prev) => ({ ...prev, [connectionId]: true }));
+    try {
+      await syncBankConnection(connectionId);
+    } finally {
+      setSyncingIds((prev) => ({ ...prev, [connectionId]: false }));
+    }
+  };
+
+  const handleConnectBank = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const institution = (customBankName.trim() || selectedBank).trim();
+    if (!institution) return;
+
+    setConnectingBank(true);
+    try {
+      await addBankConnection({
+        provider: providerMode,
+        institution_name: institution,
+        external_item_id:
+          providerMode === "meupluggy" && pluggyItemId.trim()
+            ? pluggyItemId.trim()
+            : null,
+      });
+      setConnectModalOpen(false);
+      setCustomBankName("");
+      setPluggyItemId("");
+    } finally {
+      setConnectingBank(false);
+    }
+  };
+
+  const handleAddManualAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accName.trim()) return;
+    const balanceCents = parseBRLToCents(accBalanceStr);
+
+    await addAccount({
+      bank_connection_id: null,
+      external_account_id: null,
+      name: accName.trim(),
+      institution_name: accInstitution.trim() || "Manual",
+      type: accType,
+      balance_cents: balanceCents,
+      color: accColor,
+      sprite: ACCOUNT_TYPE_ICONS[accType],
+    });
+
+    setAccountModalOpen(false);
+    setAccName("");
+    setAccInstitution("");
+    setAccBalanceStr("");
+  };
+
+  const handleFileChange = async (file: File | null) => {
+    if (!file) return;
+    setImportError("");
+    setImportFileName(file.name);
+    try {
+      const content = await file.text();
+      const lowerName = file.name.toLowerCase();
+      const parsed =
+        lowerName.endsWith(".ofx") || content.includes("<OFX>") || content.includes("<STMTTRN>")
+          ? parseOFX(content)
+          : parseCSV(content);
+
+      if (parsed.length === 0) {
+        setParsedTxs([]);
+        setImportError(
+          "Nenhuma transação encontrada neste arquivo. Verifique se é um extrato OFX ou CSV com colunas Data e Valor."
+        );
+        playSfx("error");
+        return;
+      }
+
+      setParsedTxs(parsed);
+      playSfx("coin");
+    } catch {
+      setParsedTxs([]);
+      setImportError("Não foi possível ler o arquivo selecionado.");
+      playSfx("error");
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!effectiveImportAccountId) {
+      pushToast({
+        message: "Crie ou selecione uma conta antes de importar o extrato.",
+        variant: "warning",
+      });
+      return;
+    }
+    if (parsedTxs.length === 0) return;
+
+    setImportingFile(true);
+    try {
+      await importBankTransactions(
+        effectiveImportAccountId,
+        parsedTxs.map((tx) => ({
+          externalId: tx.externalId,
+          description: tx.bankDescription,
+          amountCents: Math.abs(tx.amountCents),
+          type: tx.type,
+          occurredOn: tx.occurredOn,
+        })),
+        "ofx_csv"
+      );
+      setParsedTxs([]);
+      setImportFileName("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    } finally {
+      setImportingFile(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Page Title */}
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h1 className="font-pixel-heading text-xl sm:text-2xl font-bold leading-tight">
+            Bancos & Open Finance
+          </h1>
+          <p className="text-xs mt-0.5" style={{ color: "var(--fin-text-muted)" }}>
+            Conecte quantos bancos quiser, sincronize transações ou importe extratos OFX/CSV de graça.
+          </p>
+        </div>
+        <PixelButton
+          size="sm"
+          variant="primary"
+          icon="plus"
+          onClick={() => setConnectModalOpen(true)}
+        >
+          Banco
+        </PixelButton>
+      </div>
+
+      {/* Zero-Cost Open Finance Banner */}
+      <PixelCard variant="hero" padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="bank" size={20} />
+            <h2 className="font-pixel-heading text-sm sm:text-base font-bold">
+              Open Finance Custo Zero — 3 Formas Gratuitas
+            </h2>
+          </div>
+          <PixelBadge variant="income" icon="check">
+            100% Grátis
+          </PixelBadge>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+          <div
+            className="p-2.5 space-y-1"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="font-bold flex items-center gap-1.5">
+              <PixelIcon name="sparkle" size={14} />
+              <span>1. Sandbox Agora</span>
+            </div>
+            <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              Conecte bancos simulados (Nubank, Inter, Itaú, C6, BTG...) para testar sync e regras automáticas na hora.
+            </p>
+          </div>
+
+          <div
+            className="p-2.5 space-y-1"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="font-bold flex items-center gap-1.5">
+              <PixelIcon name="shield" size={14} />
+              <span>2. MeuPluggy Pessoal</span>
+            </div>
+            <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              Conecte seus bancos reais grátis via Open Finance Brasil configurando suas chaves pessoais do MeuPluggy.
+            </p>
+          </div>
+
+          <div
+            className="p-2.5 space-y-1"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="font-bold flex items-center gap-1.5">
+              <PixelIcon name="upload" size={14} />
+              <span>3. Extrato OFX / CSV</span>
+            </div>
+            <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              Baixe o extrato de qualquer banco brasileiro e importe localmente com detecção automática de regras.
+            </p>
+          </div>
+        </div>
+
+        {/* Per-User Pluggy Passport Configuration (No code, no .env for end users!) */}
+        <div
+          className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+          style={{
+            backgroundColor: "var(--fin-surface)",
+            border: "2px solid var(--fin-border)",
+            borderRadius: "var(--fin-border-radius)",
+          }}
+        >
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <PixelIcon name="shield" size={14} />
+              <span className="font-bold">Seu Pluggy Passport (Grátis — até 5 bancos)</span>
+              {credsStatus.hasPersonalCredentials ? (
+                <PixelBadge variant="income" icon="check">
+                  Ativo ({credsStatus.clientIdMasked})
+                </PixelBadge>
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              {credsStatus.hasPersonalCredentials
+                ? "Suas chaves estão criptografadas (AES-256) na sua conta. Basta adicionar o Item ID de cada banco abaixo e sincronizar!"
+                : "Cada pessoa conecta os próprios bancos grátis pelo celular: crie conta em passport.pluggy.ai e cole suas chaves aqui (sem mexer em código)."}
+            </p>
+            {pluggyStatus.checked && pluggyStatus.message ? (
+              <p className="text-[11px] font-semibold" style={{ color: "var(--fin-accent)" }}>
+                {pluggyStatus.message}
+              </p>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <PixelButton
+              size="sm"
+              variant="primary"
+              icon="lock"
+              onClick={() => {
+                setCredsError("");
+                setCredsModalOpen(true);
+              }}
+            >
+              {credsStatus.hasPersonalCredentials ? "Trocar Chaves" : "Configurar Agora"}
+            </PixelButton>
+            {credsStatus.hasPersonalCredentials ? (
+              <PixelButton
+                size="sm"
+                variant="ghost"
+                icon="trash"
+                aria-label="Remover chaves Pluggy"
+                onClick={() => void handleRemovePersonalCreds()}
+              />
+            ) : (
+              <PixelButton
+                size="sm"
+                variant="secondary"
+                icon="refresh"
+                loading={pluggyStatus.loading}
+                onClick={() => void handleCheckPluggy()}
+              >
+                Status
+              </PixelButton>
+            )}
+          </div>
+        </div>
+      </PixelCard>
+
+      {/* Bancos Conectados */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="refresh" size={18} />
+            <h2 className="font-pixel-heading text-base font-bold">
+              Bancos Conectados ({state.bankConnections.length})
+            </h2>
+          </div>
+          <PixelButton
+            size="sm"
+            variant="primary"
+            icon="plus"
+            onClick={() => setConnectModalOpen(true)}
+          >
+            Conectar Novo
+          </PixelButton>
+        </div>
+
+        {state.bankConnections.length === 0 ? (
+          <div
+            className="p-4 text-center space-y-2"
+            style={{
+              backgroundColor: "var(--fin-surface-alt)",
+              border: "2px dashed var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <p className="text-xs font-bold">Nenhum banco conectado ainda.</p>
+            <p className="text-[11px]" style={{ color: "var(--fin-text-muted)" }}>
+              Conecte bancos no modo Sandbox gratuito ou via MeuPluggy para sincronizar movimentações.
+            </p>
+            <PixelButton
+              size="sm"
+              variant="primary"
+              icon="bank"
+              onClick={() => setConnectModalOpen(true)}
+            >
+              Conectar primeiro banco
+            </PixelButton>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {state.bankConnections.map((conn) => {
+              const statusInfo = getConnectionStatusBadge(conn.status);
+              const isSyncing = Boolean(syncingIds[conn.id]);
+              return (
+                <div
+                  key={conn.id}
+                  className="p-3 space-y-2.5"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <PixelIcon name="bank" size={16} />
+                        <span className="font-bold text-sm">{conn.institution_name}</span>
+                        <PixelBadge variant={statusInfo.variant}>{statusInfo.label}</PixelBadge>
+                      </div>
+                      <div
+                        className="text-[11px] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                        style={{ color: "var(--fin-text-muted)" }}
+                      >
+                        <span>Via {getProviderLabel(conn.provider)}</span>
+                        <span>•</span>
+                        <span>Última sync: {formatSyncTime(conn.last_synced_at)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <PixelButton
+                      size="sm"
+                      variant="primary"
+                      icon="refresh"
+                      loading={isSyncing}
+                      onClick={() => void handleSyncBank(conn.id)}
+                    >
+                      Sincronizar agora
+                    </PixelButton>
+                    <PixelButton
+                      size="sm"
+                      variant="secondary"
+                      icon="x"
+                      onClick={() => void disconnectBank(conn.id)}
+                    >
+                      Desconectar
+                    </PixelButton>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </PixelCard>
+
+      {/* Importador OFX / CSV */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="upload" size={18} />
+            <h2 className="font-pixel-heading text-base font-bold">
+              Importar Extrato OFX ou CSV
+            </h2>
+          </div>
+          <PixelBadge variant="accent">Local & Grátis</PixelBadge>
+        </div>
+
+        <p className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
+          Funciona com extratos de Nubank, Inter, Itaú, Bradesco, Santander, C6, BTG e qualquer banco. Suas regras de legenda são aplicadas automaticamente.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+          <PixelSelect
+            label="Conta de Destino"
+            value={effectiveImportAccountId}
+            onChange={(e) => setImportAccountId(e.target.value)}
+            options={
+              state.accounts.length > 0
+                ? state.accounts.map((acc) => ({
+                    value: acc.id,
+                    label: `${acc.name} (${acc.institution_name})`,
+                  }))
+                : [{ value: "", label: "Crie uma conta abaixo primeiro" }]
+            }
+          />
+
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".ofx,.csv,text/csv,application/x-ofx"
+              onChange={(e) => void handleFileChange(e.target.files?.[0] ?? null)}
+              className="hidden"
+              id="ofx-csv-file-input"
+            />
+            <PixelButton
+              fullWidth
+              variant="secondary"
+              icon="upload"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {importFileName ? `Trocar (${importFileName})` : "Escolher arquivo .OFX / .CSV"}
+            </PixelButton>
+          </div>
+        </div>
+
+        {importError ? (
+          <div
+            role="alert"
+            className="p-2.5 text-xs font-bold flex items-center gap-2"
+            style={{
+              backgroundColor:
+                "color-mix(in srgb, var(--fin-expense-color) 14%, var(--fin-surface))",
+              border: "2px solid var(--fin-expense-color)",
+              borderRadius: "var(--fin-border-radius)",
+              color: "var(--fin-expense-color)",
+            }}
+          >
+            <PixelIcon name="alert" size={16} className="shrink-0" />
+            <span>{importError}</span>
+          </div>
+        ) : null}
+
+        {parsedTxs.length > 0 ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <PixelBadge variant="income" icon="check" size="md">
+                {parsedTxs.length} transações lidas de {importFileName}
+              </PixelBadge>
+              <PixelButton
+                size="sm"
+                variant="ghost"
+                icon="x"
+                onClick={() => {
+                  setParsedTxs([]);
+                  setImportFileName("");
+                }}
+              >
+                Limpar
+              </PixelButton>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+              {parsedTxs.slice(0, 20).map((tx) => {
+                const matched = applyLabelRules(tx.bankDescription, activeRules);
+                const cat = matched?.categoryId ? categoryMap.get(matched.categoryId) : null;
+                return (
+                  <div
+                    key={tx.externalId}
+                    className="p-2 flex items-center justify-between gap-2 text-xs"
+                    style={{
+                      backgroundColor: "var(--fin-surface-alt)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold truncate">
+                        {matched ? matched.userLabel : tx.bankDescription}
+                      </div>
+                      <div
+                        className="text-[10px] flex items-center gap-1.5 flex-wrap"
+                        style={{ color: "var(--fin-text-muted)" }}
+                      >
+                        <span>{tx.occurredOn}</span>
+                        {matched ? (
+                          <PixelBadge variant="accent">Regra: {cat?.name ?? "Auto"}</PixelBadge>
+                        ) : (
+                          <span>Sem regra (vai para pilha)</span>
+                        )}
+                      </div>
+                    </div>
+                    <span
+                      className="font-bold tabular-nums shrink-0"
+                      style={{
+                        color:
+                          tx.type === "income"
+                            ? "var(--fin-income-color)"
+                            : "var(--fin-expense-color)",
+                      }}
+                    >
+                      {formatBRL(tx.type === "income" ? Math.abs(tx.amountCents) : -Math.abs(tx.amountCents), {
+                        hide,
+                        showSign: true,
+                      })}
+                    </span>
+                  </div>
+                );
+              })}
+              {parsedTxs.length > 20 ? (
+                <p className="text-[11px] text-center font-semibold" style={{ color: "var(--fin-text-muted)" }}>
+                  + {parsedTxs.length - 20} transações adicionais prontas para importação
+                </p>
+              ) : null}
+            </div>
+
+            <PixelButton
+              fullWidth
+              variant="primary"
+              icon="check"
+              loading={importingFile}
+              onClick={() => void handleConfirmImport()}
+            >
+              Importar {parsedTxs.length} transações agora
+            </PixelButton>
+          </div>
+        ) : null}
+      </PixelCard>
+
+      {/* Minhas Contas & Patrimônio */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="chest" size={18} />
+            <h2 className="font-pixel-heading text-base font-bold">
+              Minhas Contas & Patrimônio
+            </h2>
+          </div>
+          <PixelButton
+            size="sm"
+            variant="secondary"
+            icon="plus"
+            onClick={() => setAccountModalOpen(true)}
+          >
+            Conta Manual
+          </PixelButton>
+        </div>
+
+        {/* Total Net Worth Summary */}
+        <div
+          className="p-3 flex items-center justify-between gap-2"
+          style={{
+            backgroundColor: "var(--fin-surface-alt)",
+            border: "2px solid var(--fin-border)",
+            borderRadius: "var(--fin-border-radius)",
+          }}
+        >
+          <div>
+            <div className="text-[11px] font-bold uppercase" style={{ color: "var(--fin-text-muted)" }}>
+              Patrimônio Total em Contas
+            </div>
+            <div className="font-pixel-heading text-xl font-bold tabular-nums mt-0.5">
+              {formatBRL(totalNetWorthCents, { hide })}
+            </div>
+          </div>
+          <PixelBadge variant="default" icon="wallet" size="md">
+            {state.accounts.length} {state.accounts.length === 1 ? "conta" : "contas"}
+          </PixelBadge>
+        </div>
+
+        {/* Accounts List */}
+        {state.accounts.length === 0 ? (
+          <p className="text-xs text-center py-3" style={{ color: "var(--fin-text-muted)" }}>
+            Nenhuma conta cadastrada. Adicione uma conta manual ou conecte um banco acima.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {state.accounts.map((acc) => (
+              <div
+                key={acc.id}
+                className="p-3 flex items-center justify-between gap-2.5"
+                style={{
+                  backgroundColor: "var(--fin-surface)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className="w-10 h-10 flex items-center justify-center shrink-0"
+                    style={{
+                      backgroundColor: acc.color,
+                      color: "#FFFFFF",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <PixelIcon name={ACCOUNT_TYPE_ICONS[acc.type]} size={18} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm truncate">{acc.name}</div>
+                    <div className="text-[11px] flex items-center gap-1.5 flex-wrap" style={{ color: "var(--fin-text-muted)" }}>
+                      <span>{acc.institution_name}</span>
+                      <span>•</span>
+                      <span>{ACCOUNT_TYPE_LABELS[acc.type]}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className="font-bold text-sm tabular-nums"
+                    style={{
+                      color:
+                        acc.balance_cents >= 0
+                          ? "var(--fin-income-color)"
+                          : "var(--fin-expense-color)",
+                    }}
+                  >
+                    {formatBRL(acc.balance_cents, { hide })}
+                  </span>
+                  <PixelButton
+                    size="sm"
+                    variant="ghost"
+                    icon="trash"
+                    aria-label={`Arquivar conta ${acc.name}`}
+                    onClick={() => void deleteAccount(acc.id)}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </PixelCard>
+
+      {/* Modal: + Conectar Novo Banco */}
+      <PixelModal
+        open={connectModalOpen}
+        onClose={() => setConnectModalOpen(false)}
+        title="Conectar Novo Banco"
+        subtitle="Conecte bancos ilimitados via Sandbox ou MeuPluggy"
+        icon="bank"
+      >
+        <form onSubmit={handleConnectBank} className="space-y-4">
+          <div>
+            <span className="block text-xs font-bold uppercase mb-1.5">
+              Escolha a Instituição
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+              {BRAZILIAN_BANKS.map((bank) => {
+                const isSelected = !customBankName && selectedBank === bank.name;
+                return (
+                  <button
+                    key={bank.name}
+                    type="button"
+                    onClick={() => {
+                      playSfx("click");
+                      setSelectedBank(bank.name);
+                      setCustomBankName("");
+                    }}
+                    className="p-2 text-xs font-bold text-left flex items-center gap-2 cursor-pointer pixel-press"
+                    style={{
+                      backgroundColor: isSelected
+                        ? "var(--fin-primary)"
+                        : "var(--fin-surface-alt)",
+                      color: isSelected ? "var(--fin-primary-text)" : "var(--fin-text)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <span
+                      className="w-3 h-3 shrink-0"
+                      style={{
+                        backgroundColor: bank.color,
+                        border: "1.5px solid var(--fin-border)",
+                      }}
+                    />
+                    <span className="truncate">{bank.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <PixelInput
+            label="Ou digite outro banco / corretora"
+            placeholder="Ex: Banco Pan, Rico, PagBank..."
+            value={customBankName}
+            onChange={(e) => setCustomBankName(e.target.value)}
+          />
+
+          <div>
+            <span className="block text-xs font-bold uppercase mb-1.5">
+              Tipo de Conexão
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <PixelButton
+                size="sm"
+                variant={providerMode === "sandbox" ? "primary" : "secondary"}
+                icon="sparkle"
+                onClick={() => setProviderMode("sandbox")}
+              >
+                Sandbox Grátis
+              </PixelButton>
+              <PixelButton
+                size="sm"
+                variant={providerMode === "meupluggy" ? "primary" : "secondary"}
+                icon="shield"
+                onClick={() => setProviderMode("meupluggy")}
+              >
+                MeuPluggy Real
+              </PixelButton>
+            </div>
+          </div>
+
+          {providerMode === "meupluggy" ? (
+            <PixelInput
+              label="Pluggy / MeuPluggy Item ID (opcional)"
+              placeholder="Ex: 1a2b3c4d-..."
+              value={pluggyItemId}
+              onChange={(e) => setPluggyItemId(e.target.value)}
+              helperText="Cole o Item ID do seu banco conectado no dashboard do MeuPluggy."
+            />
+          ) : null}
+
+          <PixelButton
+            type="submit"
+            fullWidth
+            variant="primary"
+            icon="check"
+            loading={connectingBank}
+          >
+            Conectar {customBankName.trim() || selectedBank}
+          </PixelButton>
+        </form>
+      </PixelModal>
+
+      {/* Modal: + Conta Manual */}
+      <PixelModal
+        open={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        title="Nova Conta Manual"
+        subtitle="Acompanhe contas, caixinhas ou dinheiro vivo"
+        icon="wallet"
+      >
+        <form onSubmit={handleAddManualAccount} className="space-y-3.5">
+          <PixelInput
+            label="Nome da Conta"
+            placeholder="Ex: Reserva de Emergência"
+            value={accName}
+            onChange={(e) => setAccName(e.target.value)}
+            required
+          />
+
+          <PixelInput
+            label="Instituição / Banco"
+            placeholder="Ex: Nubank, Inter, Carteira..."
+            value={accInstitution}
+            onChange={(e) => setAccInstitution(e.target.value)}
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <PixelSelect
+              label="Tipo de Conta"
+              value={accType}
+              onChange={(e) => setAccType(e.target.value as AccountType)}
+              options={[
+                { value: "checking", label: "Conta Corrente" },
+                { value: "savings", label: "Poupança" },
+                { value: "investment", label: "Investimentos / Caixinha" },
+                { value: "cash", label: "Carteira / Dinheiro" },
+              ]}
+            />
+
+            <PixelInput
+              label="Saldo Inicial (R$)"
+              placeholder="Ex: 1.500,00"
+              value={accBalanceStr}
+              onChange={(e) => setAccBalanceStr(e.target.value)}
+              inputMode="decimal"
+            />
+          </div>
+
+          <div>
+            <span className="block text-xs font-bold uppercase mb-1.5">Cor do Ícone</span>
+            <div className="flex flex-wrap gap-2">
+              {ACCOUNT_COLORS.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => setAccColor(hex)}
+                  aria-label={`Selecionar cor ${hex}`}
+                  className="w-8 h-8 cursor-pointer"
+                  style={{
+                    backgroundColor: hex,
+                    border:
+                      accColor === hex
+                        ? "3px solid var(--fin-text)"
+                        : "2px solid var(--fin-border)",
+                    boxShadow: accColor === hex ? "2px 2px 0px var(--fin-border)" : "none",
+                    borderRadius: "4px",
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <PixelButton type="submit" fullWidth variant="primary" icon="check">
+            Salvar Conta
+          </PixelButton>
+        </form>
+      </PixelModal>
+
+      {/* Modal: Configurar Pluggy Passport Pessoal (Grátis para cada usuário!) */}
+      <PixelModal
+        open={credsModalOpen}
+        onClose={() => setCredsModalOpen(false)}
+        title="Conectar Pluggy Passport"
+        subtitle="100% grátis para cada usuário (até 5 bancos reais)"
+        icon="shield"
+      >
+        <div className="space-y-3.5">
+          <div
+            className="p-3 text-xs space-y-1.5"
+            style={{
+              backgroundColor: "var(--fin-surface-alt)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <p className="font-bold">Passo a passo pelo celular (2 minutos):</p>
+            <ol className="list-decimal list-inside space-y-1 text-[11px]" style={{ color: "var(--fin-text-muted)" }}>
+              <li>
+                Acesse{" "}
+                <a
+                  href="https://passport.pluggy.ai"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline font-bold"
+                  style={{ color: "var(--fin-accent)" }}
+                >
+                  passport.pluggy.ai
+                </a>{" "}
+                e conecte seus bancos via Open Finance.
+              </li>
+              <li>Abra a aba <strong>Acesso via API</strong> no Pluggy Passport.</li>
+              <li>Copie seu <strong>Client ID</strong> e <strong>Client Secret</strong> e cole abaixo.</li>
+            </ol>
+          </div>
+
+          {state.isDemo ? (
+            <div
+              className="p-3 text-xs font-semibold"
+              style={{
+                backgroundColor: "color-mix(in srgb, var(--fin-expense-color) 14%, var(--fin-surface))",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              Você está no Modo Demo. Crie ou entre na sua conta real na tela de Login para salvar suas chaves com criptografia.
+            </div>
+          ) : (
+            <form onSubmit={handleSavePersonalCreds} className="space-y-3">
+              <PixelInput
+                label="Pluggy Client ID"
+                placeholder="ex: 1a2b3c4d-..."
+                value={inputClientId}
+                onChange={(e) => setInputClientId(e.target.value)}
+                required
+              />
+              <PixelInput
+                label="Pluggy Client Secret"
+                type="password"
+                placeholder="Cole seu Client Secret"
+                value={inputClientSecret}
+                onChange={(e) => setInputClientSecret(e.target.value)}
+                required
+                helperText="Validado na hora e criptografado com AES-256-GCM no servidor."
+              />
+
+              {credsError ? (
+                <p
+                  role="alert"
+                  className="text-xs font-bold"
+                  style={{ color: "var(--fin-expense-color)" }}
+                >
+                  {credsError}
+                </p>
+              ) : null}
+
+              <PixelButton
+                type="submit"
+                fullWidth
+                variant="primary"
+                icon="check"
+                loading={savingCreds}
+              >
+                Validar e Salvar Chaves
+              </PixelButton>
+            </form>
+          )}
+        </div>
+      </PixelModal>
+    </div>
+  );
+}

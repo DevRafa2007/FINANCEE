@@ -1,0 +1,19 @@
+{
+  "name": "FINANCEE — Finanças em Pixel Art",
+  "short_name": "FINANCEE",
+  "description": "Organize contas, cartões, parcelas, metas e orçamento mensal num RPG financeiro personalizável.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0F172A",
+  "theme_color": "#1E293B",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

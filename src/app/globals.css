@@ -1,0 +1,175 @@
+@import "tailwindcss";
+
+:root {
+  --fin-bg: #FFF9F0;
+  --fin-surface: #FFFFFF;
+  --fin-surface-alt: #FEF3C7;
+  --fin-text: #111827;
+  --fin-text-muted: #4B5563;
+  --fin-border: #111827;
+  --fin-primary: #EC4899;
+  --fin-primary-text: #111827;
+  --fin-secondary: #FDE68A;
+  --fin-secondary-text: #111827;
+  --fin-accent: #7C3AED;
+  --fin-hero-start: #F4B8D4;
+  --fin-hero-end: #FDE68A;
+  --fin-hp-color: #DC2626;
+  --fin-mp-color: #2563EB;
+  --fin-income-color: #15803D;
+  --fin-expense-color: #B91C1C;
+  --fin-border-width: 3px;
+  --fin-border-radius: 6px;
+  --fin-shadow-offset: 4px;
+  --fin-shadow: 4px 4px 0px #111827;
+  --fin-pixel-scale: 2;
+  --fin-font-heading: "Pixelify Sans", monospace;
+  --fin-font-body: "Space Grotesk", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  background-color: var(--fin-bg);
+  color: var(--fin-text);
+  font-family: var(--fin-font-body);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Pixel-art background patterns */
+html[data-bg-pattern="dots"] body {
+  background-image: radial-gradient(color-mix(in srgb, var(--fin-border) 14%, transparent) 1.5px, transparent 1.5px);
+  background-size: 16px 16px;
+}
+
+html[data-bg-pattern="grid"] body {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--fin-border) 10%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--fin-border) 10%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+html[data-bg-pattern="checker"] body {
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--fin-border) 6%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--fin-border) 6%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--fin-border) 6%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--fin-border) 6%, transparent) 75%);
+  background-size: 24px 24px;
+  background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+}
+
+html[data-bg-pattern="stars"] body {
+  background-image:
+    radial-gradient(color-mix(in srgb, var(--fin-accent) 28%, transparent) 2px, transparent 2px),
+    radial-gradient(color-mix(in srgb, var(--fin-primary) 20%, transparent) 1.5px, transparent 1.5px);
+  background-size: 36px 36px, 24px 24px;
+  background-position: 0 0, 12px 18px;
+}
+
+html[data-bg-pattern="coins"] body {
+  background-image:
+    radial-gradient(circle, color-mix(in srgb, var(--fin-secondary) 35%, transparent) 3px, transparent 3px),
+    radial-gradient(circle, color-mix(in srgb, var(--fin-primary) 16%, transparent) 2px, transparent 2px);
+  background-size: 40px 40px;
+  background-position: 0 0, 20px 20px;
+}
+
+.font-pixel-heading {
+  font-family: var(--fin-font-heading);
+  letter-spacing: 0.01em;
+}
+
+.font-pixel-body {
+  font-family: var(--fin-font-body);
+}
+
+.pixel-frame {
+  border: var(--fin-border-width) solid var(--fin-border);
+  border-radius: var(--fin-border-radius);
+  box-shadow: var(--fin-shadow);
+}
+
+.pixel-hero {
+  background: linear-gradient(135deg, var(--fin-hero-start) 0%, var(--fin-hero-end) 100%);
+  border: var(--fin-border-width) solid var(--fin-border);
+  border-radius: var(--fin-border-radius);
+  box-shadow: var(--fin-shadow);
+}
+
+.pixel-press {
+  transition: transform 90ms steps(2, end), box-shadow 90ms steps(2, end);
+}
+
+.pixel-press:active {
+  transform: translate(var(--fin-shadow-offset), var(--fin-shadow-offset));
+  box-shadow: none !important;
+}
+
+.pixel-image {
+  image-rendering: pixelated;
+}
+
+@keyframes hpPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.animate-hp-pulse {
+  animation: hpPulse 1s steps(2, end) infinite;
+}
+
+@keyframes floatPixel {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.animate-float-pixel {
+  animation: floatPixel 2.2s steps(3, end) infinite;
+}
+
+html[data-motion="reduced"] *,
+html[data-motion="off"] *,
+@media (prefers-reduced-motion: reduce) {
+  .animate-hp-pulse,
+  .animate-float-pixel {
+    animation: none !important;
+  }
+  .pixel-press {
+    transition: none !important;
+  }
+}
+
+/* Safe area helpers for mobile notches & iOS home indicator */
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 12px);
+}
+
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), 8px);
+}
+
+/* Hide horizontal scrollbar on pill carousels while keeping scroll functional */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

@@ -1,0 +1,2127 @@
+"use client";
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { createClient } from "@/lib/supabase/client";
+import { buildDemoFinanceState, buildEmptyUserState } from "./sample-data";
+import {
+  calculateLevelFromXp,
+  evaluateStreakTransition,
+  XP_REWARDS,
+} from "@/lib/domain/gamification";
+import { generateInstallmentPlan } from "@/lib/domain/installments";
+import { getCurrentDateISO, getCurrentMonthKey } from "@/lib/domain/money";
+import { applyLabelRules } from "@/lib/domain/ofx-csv";
+import {
+  PRESET_THEMES,
+  ThemeTokensSchema,
+  type ThemeTokens,
+} from "@/lib/domain/theme";
+import { useTheme } from "@/components/theme/ThemeProvider";
+import type {
+  Account,
+  BankConnection,
+  BillPayment,
+  BudgetEnvelope,
+  CardInstallment,
+  CardPurchase,
+  Category,
+  CreditCard,
+  FinanceState,
+  Goal,
+  Income,
+  InvestmentPlan,
+  LabelRule,
+  NavTabKey,
+  RecurringBill,
+  Transaction,
+  WidgetKey,
+} from "@/types/finance";
+
+const DEMO_STORAGE_KEY = "financee_demo_state_v1";
+
+export interface ToastNotice {
+  id: string;
+  message: string;
+  xpDelta?: number;
+  coinDelta?: number;
+  variant?: "success" | "info" | "warning" | "chest";
+}
+
+interface AddTransactionInput {
+  account_id: string | null;
+  category_id: string | null;
+  bank_description: string;
+  user_label: string;
+  amount_cents: number;
+  type: "income" | "expense" | "transfer";
+  occurred_on: string;
+  notes?: string | null;
+  tags?: string[];
+  source?: "manual" | "open_finance" | "ofx_csv" | "installment";
+}
+
+interface AddCardInput {
+  name: string;
+  bank_name: string;
+  last_four: string;
+  credit_limit_cents: number;
+  closing_day: number;
+  due_day: number;
+  color: string;
+  sprite: string;
+}
+
+interface AddCardPurchaseInput {
+  card_id: string;
+  category_id: string | null;
+  user_label: string;
+  bank_description?: string;
+  installment_cents?: number;
+  total_cents?: number;
+  installment_count: number;
+  purchased_on: string;
+  notes?: string | null;
+}
+
+interface AddGoalInput {
+  name: string;
+  kind: "savings" | "debt_boss";
+  sprite: string;
+  color: string;
+  target_cents: number;
+  current_cents: number;
+  deadline: string;
+  monthly_yield_rate: number;
+  priority: "high" | "medium" | "low";
+  linked_account_id?: string | null;
+}
+
+interface FinanceContextValue {
+  state: FinanceState;
+  loading: boolean;
+  toasts: ToastNotice[];
+  dismissToast: (id: string) => void;
+  pushToast: (toast: Omit<ToastNotice, "id">) => void;
+  refreshFromServer: () => Promise<void>;
+  togglePrivacyMode: () => Promise<void>;
+  updateProfile: (patch: { display_name?: string; avatar_sprite?: string }) => Promise<void>;
+  updateLayout: (patch: { widgets?: WidgetKey[]; bottom_nav?: NavTabKey[] }) => Promise<void>;
+  saveThemeToCloud: (name: string, tokens: ThemeTokens) => Promise<void>;
+  // Transactions & Rules
+  addTransaction: (input: AddTransactionInput) => Promise<void>;
+  labelTransaction: (
+    txId: string,
+    userLabel: string,
+    categoryId: string | null,
+    opts?: { notes?: string; tags?: string[]; createRulePattern?: string }
+  ) => Promise<void>;
+  splitTransaction: (
+    txId: string,
+    parts: Array<{ userLabel: string; categoryId: string | null; amountCents: number }>
+  ) => Promise<void>;
+  deleteTransaction: (txId: string) => Promise<void>;
+  createLabelRule: (input: {
+    match_pattern: string;
+    match_type: "contains" | "starts_with" | "exact";
+    target_label: string;
+    category_id: string | null;
+  }) => Promise<void>;
+  deleteLabelRule: (ruleId: string) => Promise<void>;
+  importBankTransactions: (
+    accountId: string,
+    items: Array<{
+      externalId: string;
+      description: string;
+      amountCents: number;
+      type: "income" | "expense";
+      occurredOn: string;
+    }>,
+    source?: "open_finance" | "ofx_csv"
+  ) => Promise<number>;
+  // Cards & Installments
+  addCard: (input: AddCardInput) => Promise<void>;
+  deleteCard: (cardId: string) => Promise<void>;
+  addCardPurchase: (input: AddCardPurchaseInput) => Promise<void>;
+  deleteCardPurchase: (purchaseId: string) => Promise<void>;
+  reconcileInstallment: (installmentId: string, transactionId: string) => Promise<void>;
+  markInstallmentPaid: (installmentId: string) => Promise<void>;
+  // Plan (Income, Fixed Bills, Investments, Envelopes, Closing)
+  addIncome: (input: Omit<Income, "id" | "user_id">) => Promise<void>;
+  deleteIncome: (id: string) => Promise<void>;
+  addRecurringBill: (input: Omit<RecurringBill, "id" | "user_id">) => Promise<void>;
+  deleteRecurringBill: (id: string) => Promise<void>;
+  toggleBillPayment: (billId: string, month: string, amountCents: number) => Promise<void>;
+  upsertBudgetEnvelope: (categoryId: string, month: string, limitCents: number) => Promise<void>;
+  addInvestmentPlan: (input: Omit<InvestmentPlan, "id" | "user_id">) => Promise<void>;
+  deleteInvestmentPlan: (id: string) => Promise<void>;
+  completePaydayRitual: () => Promise<void>;
+  closeCurrentMonth: (params: {
+    month: string;
+    totalIncomeCents: number;
+    totalSpentCents: number;
+    totalSavedCents: number;
+    withinBudget: boolean;
+    goalsMet: boolean;
+  }) => Promise<void>;
+  // Goals
+  addGoal: (input: AddGoalInput) => Promise<void>;
+  deleteGoal: (goalId: string) => Promise<void>;
+  contributeToGoal: (goalId: string, amountCents: number, note?: string) => Promise<void>;
+  claimGoalMilestone: (goalId: string, milestone: number) => Promise<void>;
+  // Accounts & Banks
+  addAccount: (input: Omit<Account, "id" | "user_id" | "is_archived">) => Promise<void>;
+  deleteAccount: (accountId: string) => Promise<void>;
+  addBankConnection: (input: {
+    provider: "pluggy" | "meupluggy" | "sandbox" | "manual";
+    institution_name: string;
+    external_item_id?: string | null;
+  }) => Promise<BankConnection>;
+  syncBankConnection: (connectionId: string) => Promise<number>;
+  disconnectBank: (connectionId: string) => Promise<void>;
+  // Gamification shop
+  buyStreakShield: () => Promise<boolean>;
+  buyCosmeticItem: (itemKey: string, itemType: "theme" | "mascot" | "pattern", costCoins: number) => Promise<boolean>;
+  // Demo & Account helpers
+  loadSampleData: () => Promise<void>;
+  signOut: () => Promise<void>;
+}
+
+const FinanceContext = createContext<FinanceContextValue | null>(null);
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+const DEFAULT_CATEGORIES_SEED = [
+  { name: "Alimentação", type: "expense", icon: "potion", color: "#F97316", sort_order: 1 },
+  { name: "Mercado", type: "expense", icon: "bag", color: "#22C55E", sort_order: 2 },
+  { name: "Moradia", type: "expense", icon: "home", color: "#6366F1", sort_order: 3 },
+  { name: "Transporte", type: "expense", icon: "bolt", color: "#0EA5E9", sort_order: 4 },
+  { name: "Saúde", type: "expense", icon: "heart", color: "#EF4444", sort_order: 5 },
+  { name: "Lazer", type: "expense", icon: "gamepad", color: "#EC4899", sort_order: 6 },
+  { name: "Assinaturas", type: "expense", icon: "scroll", color: "#8B5CF6", sort_order: 7 },
+  { name: "Eletrônicos", type: "expense", icon: "gem", color: "#14B8A6", sort_order: 8 },
+  { name: "Educação", type: "expense", icon: "book", color: "#EAB308", sort_order: 9 },
+  { name: "Salário", type: "income", icon: "coin", color: "#10B981", sort_order: 10 },
+  { name: "Freelance", type: "income", icon: "sword", color: "#3B82F6", sort_order: 11 },
+  { name: "Investimentos", type: "both", icon: "chest", color: "#F59E0B", sort_order: 12 },
+  { name: "Outros", type: "both", icon: "tag", color: "#64748B", sort_order: 13 },
+] as const;
+
+export function FinanceProvider({ children }: { children: React.ReactNode }) {
+  const { setTokens, playSfx } = useTheme();
+  const [state, setState] = useState<FinanceState>(() => buildDemoFinanceState());
+  const [loading, setLoading] = useState(true);
+  const [toasts, setToasts] = useState<ToastNotice[]>([]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (toast: Omit<ToastNotice, "id">) => {
+      const id = makeId("toast");
+      setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3600);
+    },
+    []
+  );
+
+  // Persist demo state to localStorage when in demo mode
+  const persistDemoIfNeeded = useCallback((next: FinanceState) => {
+    if (next.isDemo && typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, []);
+
+  const awardXpAndCoins = useCallback(
+    async (
+      action: string,
+      xpDelta: number,
+      coinDelta: number,
+      toastMessage?: string,
+      variant: ToastNotice["variant"] = "success"
+    ) => {
+      setState((prev) => {
+        const nextXp = prev.profile.xp + xpDelta;
+        const nextCoins = Math.max(0, prev.profile.coins + coinDelta);
+        const levelInfo = calculateLevelFromXp(nextXp);
+        const leveledUp = levelInfo.level > prev.profile.level;
+
+        if (leveledUp) {
+          playSfx("levelup");
+          pushToast({
+            message: `LEVEL UP! Nível ${levelInfo.level} — ${levelInfo.title}!`,
+            variant: "chest",
+          });
+        } else if (toastMessage) {
+          playSfx(variant === "chest" ? "chest" : "coin");
+          pushToast({ message: toastMessage, xpDelta, coinDelta, variant });
+        }
+
+        const next: FinanceState = {
+          ...prev,
+          profile: {
+            ...prev.profile,
+            xp: nextXp,
+            coins: nextCoins,
+            level: levelInfo.level,
+            title: levelInfo.title,
+          },
+        };
+        persistDemoIfNeeded(next);
+
+        if (!prev.isDemo) {
+          const supabase = createClient();
+          void supabase
+            .from("profiles")
+            .update({
+              xp: nextXp,
+              coins: nextCoins,
+              level: levelInfo.level,
+              title: levelInfo.title,
+            })
+            .eq("id", prev.userId);
+          void supabase.from("xp_ledger").insert({
+            user_id: prev.userId,
+            action,
+            xp_delta: xpDelta,
+            coin_delta: coinDelta,
+          });
+        }
+
+        return next;
+      });
+    },
+    [persistDemoIfNeeded, playSfx, pushToast]
+  );
+
+  const refreshFromServer = useCallback(async () => {
+    setLoading(true);
+    try {
+      const supabase = createClient();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) {
+        // Load persisted demo state or fresh demo state
+        if (typeof window !== "undefined") {
+          const raw = window.localStorage.getItem(DEMO_STORAGE_KEY);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw) as FinanceState;
+              if (parsed && parsed.profile && Array.isArray(parsed.accounts)) {
+                setState({ ...parsed, isDemo: true });
+                setLoading(false);
+                return;
+              }
+            } catch {
+              // fallback to fresh demo
+            }
+          }
+        }
+        const fresh = buildDemoFinanceState();
+        setState(fresh);
+        persistDemoIfNeeded(fresh);
+        setLoading(false);
+        return;
+      }
+
+      // Authenticated Supabase user: ensure bootstrap rows exist
+      const displayName =
+        (user.user_metadata?.full_name as string | undefined) ||
+        (user.user_metadata?.name as string | undefined) ||
+        user.email?.split("@")[0] ||
+        "Aventureiro";
+
+      const { data: existingProfile } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", user.id)
+        .maybeSingle();
+
+      if (!existingProfile) {
+        await supabase.from("profiles").upsert({ id: user.id, display_name: displayName });
+        await supabase.from("home_layouts").upsert({ user_id: user.id });
+        await supabase.from("streaks").upsert({ user_id: user.id, shields_available: 1 });
+        await supabase.from("user_themes").insert({
+          user_id: user.id,
+          name: PRESET_THEMES[0].name,
+          is_active: true,
+          tokens: PRESET_THEMES[0].tokens,
+        });
+        await supabase.from("categories").insert(
+          DEFAULT_CATEGORIES_SEED.map((c) => ({
+            ...c,
+            user_id: user.id,
+            is_system: true,
+          }))
+        );
+        await supabase.from("user_inventory").upsert([
+          { user_id: user.id, item_key: "theme:brutal-pastel", item_type: "theme", unlocked_via: "starter" },
+          { user_id: user.id, item_key: "theme:arcade-noturno", item_type: "theme", unlocked_via: "starter" },
+          { user_id: user.id, item_key: "theme:papel-tinta", item_type: "theme", unlocked_via: "starter" },
+          { user_id: user.id, item_key: "mascot:frog", item_type: "mascot", unlocked_via: "starter" },
+          { user_id: user.id, item_key: "mascot:cat", item_type: "mascot", unlocked_via: "starter" },
+        ]);
+      }
+
+      // Load all tables in parallel
+      const [
+        profileRes,
+        layoutRes,
+        themeRes,
+        connRes,
+        accRes,
+        catRes,
+        ruleRes,
+        txRes,
+        cardRes,
+        purchaseRes,
+        instRes,
+        incRes,
+        billRes,
+        bpRes,
+        budRes,
+        invPlanRes,
+        closingRes,
+        goalRes,
+        gcRes,
+        streakRes,
+        invRes,
+        achRes,
+      ] = await Promise.all([
+        supabase.from("profiles").select("*").eq("id", user.id).single(),
+        supabase.from("home_layouts").select("*").eq("user_id", user.id).maybeSingle(),
+        supabase.from("user_themes").select("*").eq("user_id", user.id).eq("is_active", true).limit(1).maybeSingle(),
+        supabase.from("bank_connections").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
+        supabase.from("accounts").select("*").eq("user_id", user.id).eq("is_archived", false).order("created_at"),
+        supabase.from("categories").select("*").eq("user_id", user.id).order("sort_order"),
+        supabase.from("label_rules").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
+        supabase.from("transactions").select("*").eq("user_id", user.id).order("occurred_on", { ascending: false }).limit(500),
+        supabase.from("cards").select("*").eq("user_id", user.id).eq("is_archived", false).order("created_at"),
+        supabase.from("card_purchases").select("*").eq("user_id", user.id).order("purchased_on", { ascending: false }),
+        supabase.from("card_installments").select("*").eq("user_id", user.id).order("billing_month"),
+        supabase.from("incomes").select("*").eq("user_id", user.id).order("expected_day"),
+        supabase.from("recurring_bills").select("*").eq("user_id", user.id).eq("is_active", true).order("due_day"),
+        supabase.from("bill_payments").select("*").eq("user_id", user.id),
+        supabase.from("budgets").select("*").eq("user_id", user.id),
+        supabase.from("investment_plans").select("*").eq("user_id", user.id).eq("is_active", true),
+        supabase.from("month_closings").select("*").eq("user_id", user.id).order("month", { ascending: false }),
+        supabase.from("goals").select("*").eq("user_id", user.id).order("created_at"),
+        supabase.from("goal_contributions").select("*").eq("user_id", user.id).order("contributed_on", { ascending: false }),
+        supabase.from("streaks").select("*").eq("user_id", user.id).maybeSingle(),
+        supabase.from("user_inventory").select("*").eq("user_id", user.id),
+        supabase.from("user_achievements").select("*").eq("user_id", user.id),
+      ]);
+
+      const base = buildEmptyUserState(user.id, user.email ?? null, displayName);
+
+      if (themeRes.data?.tokens) {
+        const parsedTheme = ThemeTokensSchema.safeParse(themeRes.data.tokens);
+        if (parsedTheme.success) {
+          setTokens(parsedTheme.data, themeRes.data.name || "Personalizado");
+        }
+      }
+
+      setState({
+        ...base,
+        isDemo: false,
+        profile: profileRes.data ?? base.profile,
+        layout: layoutRes.data ?? base.layout,
+        bankConnections: (connRes.data ?? []) as BankConnection[],
+        accounts: (accRes.data ?? []) as Account[],
+        categories: (catRes.data ?? []) as Category[],
+        labelRules: (ruleRes.data ?? []) as LabelRule[],
+        transactions: (txRes.data ?? []) as Transaction[],
+        cards: (cardRes.data ?? []) as CreditCard[],
+        cardPurchases: (purchaseRes.data ?? []) as CardPurchase[],
+        cardInstallments: (instRes.data ?? []) as CardInstallment[],
+        incomes: (incRes.data ?? []) as Income[],
+        recurringBills: (billRes.data ?? []) as RecurringBill[],
+        billPayments: (bpRes.data ?? []) as BillPayment[],
+        budgets: (budRes.data ?? []) as BudgetEnvelope[],
+        investmentPlans: (invPlanRes.data ?? []) as InvestmentPlan[],
+        monthClosings: closingRes.data ?? [],
+        goals: (goalRes.data ?? []).map((g) => ({
+          ...g,
+          monthly_yield_rate: Number(g.monthly_yield_rate ?? 0),
+        })) as Goal[],
+        goalContributions: gcRes.data ?? [],
+        streak: streakRes.data ?? base.streak,
+        inventory: invRes.data ?? [],
+        achievements: achRes.data ?? [],
+      });
+    } catch (err) {
+      console.error("Erro ao carregar dados do FINANCEE:", err);
+      pushToast({ message: "Erro ao sincronizar dados. Tente novamente.", variant: "warning" });
+    } finally {
+      setLoading(false);
+    }
+  }, [persistDemoIfNeeded, pushToast, setTokens]);
+
+  useEffect(() => {
+    void refreshFromServer();
+  }, [refreshFromServer]);
+
+  const togglePrivacyMode = useCallback(async () => {
+    setState((prev) => {
+      const nextPrivacy = !prev.profile.privacy_mode;
+      const next = {
+        ...prev,
+        profile: { ...prev.profile, privacy_mode: nextPrivacy },
+      };
+      persistDemoIfNeeded(next);
+      if (!prev.isDemo) {
+        const supabase = createClient();
+        void supabase.from("profiles").update({ privacy_mode: nextPrivacy }).eq("id", prev.userId);
+      }
+      return next;
+    });
+  }, [persistDemoIfNeeded]);
+
+  const updateProfile = useCallback(
+    async (patch: { display_name?: string; avatar_sprite?: string }) => {
+      setState((prev) => {
+        const next = { ...prev, profile: { ...prev.profile, ...patch } };
+        persistDemoIfNeeded(next);
+        if (!prev.isDemo) {
+          const supabase = createClient();
+          void supabase.from("profiles").update(patch).eq("id", prev.userId);
+        }
+        return next;
+      });
+    },
+    [persistDemoIfNeeded]
+  );
+
+  const updateLayout = useCallback(
+    async (patch: { widgets?: WidgetKey[]; bottom_nav?: NavTabKey[] }) => {
+      setState((prev) => {
+        const nextLayout = { ...prev.layout, ...patch };
+        const next = { ...prev, layout: nextLayout };
+        persistDemoIfNeeded(next);
+        if (!prev.isDemo) {
+          const supabase = createClient();
+          void supabase
+            .from("home_layouts")
+            .upsert({
+              user_id: prev.userId,
+              widgets: nextLayout.widgets,
+              bottom_nav: nextLayout.bottom_nav,
+              updated_at: new Date().toISOString(),
+            });
+        }
+        return next;
+      });
+    },
+    [persistDemoIfNeeded]
+  );
+
+  const saveThemeToCloud = useCallback(
+    async (name: string, tokens: ThemeTokens) => {
+      setTokens(tokens, name);
+      if (!state.isDemo) {
+        const supabase = createClient();
+        const { data: existing } = await supabase
+          .from("user_themes")
+          .select("id")
+          .eq("user_id", state.userId)
+          .eq("is_active", true)
+          .limit(1)
+          .maybeSingle();
+
+        if (existing) {
+          await supabase
+            .from("user_themes")
+            .update({ name, tokens, updated_at: new Date().toISOString() })
+            .eq("id", existing.id);
+        } else {
+          await supabase.from("user_themes").insert({
+            user_id: state.userId,
+            name,
+            is_active: true,
+            tokens,
+          });
+        }
+      }
+    },
+    [setTokens, state.isDemo, state.userId]
+  );
+
+  const addTransaction = useCallback(
+    async (input: AddTransactionInput) => {
+      const id = makeId("tx");
+      const tx: Transaction = {
+        id,
+        user_id: state.userId,
+        account_id: input.account_id,
+        category_id: input.category_id,
+        external_transaction_id: null,
+        source: input.source ?? "manual",
+        bank_description: input.bank_description || input.user_label,
+        user_label: input.user_label || null,
+        amount_cents: Math.abs(Math.round(input.amount_cents)),
+        type: input.type,
+        occurred_on: input.occurred_on,
+        notes: input.notes ?? null,
+        tags: input.tags ?? [],
+        receipt_path: null,
+        parent_transaction_id: null,
+        transfer_pair_id: null,
+        is_labeled: Boolean(input.user_label?.trim()),
+      };
+
+      setState((prev) => {
+        const delta =
+          tx.type === "income" ? tx.amount_cents : tx.type === "expense" ? -tx.amount_cents : 0;
+        const nextAccounts = prev.accounts.map((a) =>
+          a.id === tx.account_id ? { ...a, balance_cents: a.balance_cents + delta } : a
+        );
+        const next: FinanceState = {
+          ...prev,
+          accounts: nextAccounts,
+          transactions: [tx, ...prev.transactions],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("transactions").insert(tx);
+        if (tx.account_id && tx.type !== "transfer") {
+          const targetAcc = state.accounts.find((a) => a.id === tx.account_id);
+          if (targetAcc) {
+            const delta = tx.type === "income" ? tx.amount_cents : -tx.amount_cents;
+            await supabase
+              .from("accounts")
+              .update({ balance_cents: targetAcc.balance_cents + delta })
+              .eq("id", targetAcc.id);
+          }
+        }
+      }
+
+      await awardXpAndCoins(
+        "add_transaction",
+        XP_REWARDS.LABEL_TX,
+        1,
+        "Lançamento registrado!"
+      );
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.accounts, state.isDemo, state.userId]
+  );
+
+  const labelTransaction = useCallback(
+    async (
+      txId: string,
+      userLabel: string,
+      categoryId: string | null,
+      opts?: { notes?: string; tags?: string[]; createRulePattern?: string }
+    ) => {
+      const remainingBefore = state.transactions.filter((t) => !t.is_labeled).length;
+      const wasUnlabeled = state.transactions.some((t) => t.id === txId && !t.is_labeled);
+
+      let newRule: LabelRule | null = null;
+      if (opts?.createRulePattern?.trim()) {
+        newRule = {
+          id: makeId("rule"),
+          user_id: state.userId,
+          match_pattern: opts.createRulePattern.trim().toUpperCase(),
+          match_type: "contains",
+          target_label: userLabel.trim(),
+          category_id: categoryId,
+          is_active: true,
+        };
+      }
+
+      setState((prev) => {
+        const nextTxs = prev.transactions.map((t) =>
+          t.id === txId
+            ? {
+                ...t,
+                user_label: userLabel.trim(),
+                category_id: categoryId,
+                notes: opts?.notes ?? t.notes,
+                tags: opts?.tags ?? t.tags,
+                is_labeled: true,
+              }
+            : t
+        );
+        const next: FinanceState = {
+          ...prev,
+          transactions: nextTxs,
+          labelRules: newRule ? [newRule, ...prev.labelRules] : prev.labelRules,
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("transactions")
+          .update({
+            user_label: userLabel.trim(),
+            category_id: categoryId,
+            notes: opts?.notes,
+            tags: opts?.tags,
+            is_labeled: true,
+          })
+          .eq("id", txId);
+        if (newRule) {
+          await supabase.from("label_rules").insert(newRule);
+        }
+      }
+
+      if (wasUnlabeled && remainingBefore === 1) {
+        await awardXpAndCoins(
+          "clear_unlabeled_stack",
+          XP_REWARDS.LABEL_TX + XP_REWARDS.CLEAR_UNLABELED_STACK,
+          25,
+          "Pilha zerada! Baú pequeno aberto!",
+          "chest"
+        );
+      } else {
+        await awardXpAndCoins("label_tx", XP_REWARDS.LABEL_TX, 2, "Transação legendada!");
+      }
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo, state.transactions, state.userId]
+  );
+
+  const splitTransaction = useCallback(
+    async (
+      txId: string,
+      parts: Array<{ userLabel: string; categoryId: string | null; amountCents: number }>
+    ) => {
+      const parent = state.transactions.find((t) => t.id === txId);
+      if (!parent || parts.length < 2) return;
+
+      const children: Transaction[] = parts.map((p) => ({
+        ...parent,
+        id: makeId("tx"),
+        user_label: p.userLabel,
+        category_id: p.categoryId,
+        amount_cents: p.amountCents,
+        parent_transaction_id: parent.id,
+        is_labeled: true,
+      }));
+
+      setState((prev) => {
+        const next: FinanceState = {
+          ...prev,
+          transactions: [
+            ...children,
+            ...prev.transactions.filter((t) => t.id !== parent.id),
+          ],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("transactions").insert(children);
+        await supabase.from("transactions").delete().eq("id", parent.id);
+      }
+      pushToast({ message: `Transação dividida em ${parts.length} partes!`, variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.transactions]
+  );
+
+  const deleteTransaction = useCallback(
+    async (txId: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          transactions: prev.transactions.filter((t) => t.id !== txId),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("transactions").delete().eq("id", txId);
+      }
+      pushToast({ message: "Transação removida.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  const createLabelRule = useCallback(
+    async (input: {
+      match_pattern: string;
+      match_type: "contains" | "starts_with" | "exact";
+      target_label: string;
+      category_id: string | null;
+    }) => {
+      const rule: LabelRule = {
+        id: makeId("rule"),
+        user_id: state.userId,
+        ...input,
+        is_active: true,
+      };
+      setState((prev) => {
+        const next = { ...prev, labelRules: [rule, ...prev.labelRules] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("label_rules").insert(rule);
+      }
+      pushToast({ message: "Regra automática criada!", variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.userId]
+  );
+
+  const deleteLabelRule = useCallback(
+    async (ruleId: string) => {
+      setState((prev) => {
+        const next = { ...prev, labelRules: prev.labelRules.filter((r) => r.id !== ruleId) };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("label_rules").delete().eq("id", ruleId);
+      }
+    },
+    [persistDemoIfNeeded, state.isDemo]
+  );
+
+  const importBankTransactions = useCallback(
+    async (
+      accountId: string,
+      items: Array<{
+        externalId: string;
+        description: string;
+        amountCents: number;
+        type: "income" | "expense";
+        occurredOn: string;
+      }>,
+      source: "open_finance" | "ofx_csv" = "ofx_csv"
+    ): Promise<number> => {
+      const existingExtIds = new Set(
+        state.transactions.map((t) => t.external_transaction_id).filter(Boolean)
+      );
+
+      const rulesForMatcher = state.labelRules.map((r) => ({
+        matchPattern: r.match_pattern,
+        matchType: r.match_type,
+        targetLabel: r.target_label,
+        categoryId: r.category_id,
+        isActive: r.is_active,
+      }));
+
+      const newTxs: Transaction[] = [];
+      for (const item of items) {
+        if (existingExtIds.has(item.externalId)) continue;
+        const matched = applyLabelRules(item.description, rulesForMatcher);
+        newTxs.push({
+          id: makeId("tx"),
+          user_id: state.userId,
+          account_id: accountId,
+          category_id: matched?.categoryId ?? null,
+          external_transaction_id: item.externalId,
+          source,
+          bank_description: item.description,
+          user_label: matched?.userLabel ?? null,
+          amount_cents: Math.abs(Math.round(item.amountCents)),
+          type: item.type,
+          occurred_on: item.occurredOn,
+          notes: null,
+          tags: [],
+          receipt_path: null,
+          parent_transaction_id: null,
+          transfer_pair_id: null,
+          is_labeled: Boolean(matched?.userLabel),
+        });
+      }
+
+      if (newTxs.length === 0) return 0;
+
+      setState((prev) => {
+        const next: FinanceState = {
+          ...prev,
+          transactions: [...newTxs, ...prev.transactions],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("transactions").insert(newTxs);
+      }
+
+      await awardXpAndCoins(
+        "import_transactions",
+        15,
+        10,
+        `${newTxs.length} transações importadas!`
+      );
+
+      return newTxs.length;
+    },
+    [
+      awardXpAndCoins,
+      persistDemoIfNeeded,
+      state.isDemo,
+      state.labelRules,
+      state.transactions,
+      state.userId,
+    ]
+  );
+
+  // Cards & Installments
+  const addCard = useCallback(
+    async (input: AddCardInput) => {
+      const card: CreditCard = {
+        id: makeId("card"),
+        user_id: state.userId,
+        account_id: null,
+        ...input,
+        is_open_finance: false,
+        is_archived: false,
+      };
+      setState((prev) => {
+        const next = { ...prev, cards: [...prev.cards, card] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("cards").insert(card);
+      }
+      await awardXpAndCoins("add_card", 10, 5, `Cartão ${card.name} adicionado!`);
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo, state.userId]
+  );
+
+  const deleteCard = useCallback(
+    async (cardId: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          cards: prev.cards.filter((c) => c.id !== cardId),
+          cardPurchases: prev.cardPurchases.filter((p) => p.card_id !== cardId),
+          cardInstallments: prev.cardInstallments.filter((i) => i.card_id !== cardId),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("cards").delete().eq("id", cardId);
+      }
+      pushToast({ message: "Cartão removido.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  const addCardPurchase = useCallback(
+    async (input: AddCardPurchaseInput) => {
+      const card = state.cards.find((c) => c.id === input.card_id);
+      if (!card) return;
+
+      const plan = generateInstallmentPlan({
+        totalCents: input.total_cents,
+        installmentCents: input.installment_cents,
+        installmentCount: input.installment_count,
+        purchaseDateISO: input.purchased_on,
+        closingDay: card.closing_day,
+        userLabel: input.user_label,
+      });
+
+      const purchaseId = makeId("pur");
+      const purchase: CardPurchase = {
+        id: purchaseId,
+        user_id: state.userId,
+        card_id: card.id,
+        category_id: input.category_id,
+        user_label: input.user_label.trim(),
+        bank_description: input.bank_description?.trim() || null,
+        total_amount_cents: plan.totalCents,
+        installment_count: input.installment_count,
+        purchased_on: input.purchased_on,
+        notes: input.notes ?? null,
+      };
+
+      const installments: CardInstallment[] = plan.installments.map((inst) => ({
+        id: makeId("inst"),
+        user_id: state.userId,
+        card_id: card.id,
+        purchase_id: purchaseId,
+        installment_number: inst.number,
+        total_installments: inst.total,
+        billing_month: inst.billingMonth,
+        amount_cents: inst.amountCents,
+        status: "planned",
+        reconciled_transaction_id: null,
+      }));
+
+      setState((prev) => {
+        const next: FinanceState = {
+          ...prev,
+          cardPurchases: [purchase, ...prev.cardPurchases],
+          cardInstallments: [...prev.cardInstallments, ...installments],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("card_purchases").insert(purchase);
+        await supabase.from("card_installments").insert(installments);
+      }
+
+      await awardXpAndCoins(
+        "add_card_purchase",
+        8,
+        4,
+        `${purchase.user_label} lançado em ${purchase.installment_count}x!`
+      );
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.cards, state.isDemo, state.userId]
+  );
+
+  const deleteCardPurchase = useCallback(
+    async (purchaseId: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          cardPurchases: prev.cardPurchases.filter((p) => p.id !== purchaseId),
+          cardInstallments: prev.cardInstallments.filter((i) => i.purchase_id !== purchaseId),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("card_purchases").delete().eq("id", purchaseId);
+      }
+      pushToast({ message: "Compra parcelada removida.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  const reconcileInstallment = useCallback(
+    async (installmentId: string, transactionId: string) => {
+      const inst = state.cardInstallments.find((i) => i.id === installmentId);
+      const purchase = inst
+        ? state.cardPurchases.find((p) => p.id === inst.purchase_id)
+        : undefined;
+
+      setState((prev) => {
+        const nextInsts = prev.cardInstallments.map((i) =>
+          i.id === installmentId
+            ? { ...i, status: "reconciled" as const, reconciled_transaction_id: transactionId }
+            : i
+        );
+        const nextTxs = prev.transactions.map((t) =>
+          t.id === transactionId && purchase
+            ? {
+                ...t,
+                user_label: `${purchase.user_label} (${inst?.installment_number}/${inst?.total_installments})`,
+                category_id: purchase.category_id ?? t.category_id,
+                is_labeled: true,
+              }
+            : t
+        );
+        const next = { ...prev, cardInstallments: nextInsts, transactions: nextTxs };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("card_installments")
+          .update({ status: "reconciled", reconciled_transaction_id: transactionId })
+          .eq("id", installmentId);
+        if (purchase && inst) {
+          await supabase
+            .from("transactions")
+            .update({
+              user_label: `${purchase.user_label} (${inst.installment_number}/${inst.total_installments})`,
+              category_id: purchase.category_id,
+              is_labeled: true,
+            })
+            .eq("id", transactionId);
+        }
+      }
+
+      await awardXpAndCoins(
+        "reconcile_installment",
+        10,
+        5,
+        "Parcela conciliada com a fatura do banco!"
+      );
+    },
+    [
+      awardXpAndCoins,
+      persistDemoIfNeeded,
+      state.cardInstallments,
+      state.cardPurchases,
+      state.isDemo,
+    ]
+  );
+
+  const markInstallmentPaid = useCallback(
+    async (installmentId: string) => {
+      setState((prev) => {
+        const nextInsts = prev.cardInstallments.map((i) =>
+          i.id === installmentId ? { ...i, status: "paid" as const } : i
+        );
+        const next = { ...prev, cardInstallments: nextInsts };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("card_installments").update({ status: "paid" }).eq("id", installmentId);
+      }
+      await awardXpAndCoins("pay_installment", 5, 3, "Parcela marcada como paga!");
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo]
+  );
+
+  // Monthly Plan actions
+  const addIncome = useCallback(
+    async (input: Omit<Income, "id" | "user_id">) => {
+      const item: Income = { id: makeId("inc"), user_id: state.userId, ...input };
+      setState((prev) => {
+        const next = { ...prev, incomes: [...prev.incomes, item] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("incomes").insert(item);
+      }
+      pushToast({ message: "Renda adicionada ao plano!", variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.userId]
+  );
+
+  const deleteIncome = useCallback(
+    async (id: string) => {
+      setState((prev) => {
+        const next = { ...prev, incomes: prev.incomes.filter((i) => i.id !== id) };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("incomes").delete().eq("id", id);
+      }
+    },
+    [persistDemoIfNeeded, state.isDemo]
+  );
+
+  const addRecurringBill = useCallback(
+    async (input: Omit<RecurringBill, "id" | "user_id">) => {
+      const item: RecurringBill = { id: makeId("bill"), user_id: state.userId, ...input };
+      setState((prev) => {
+        const next = { ...prev, recurringBills: [...prev.recurringBills, item] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("recurring_bills").insert(item);
+      }
+      pushToast({ message: "Conta fixa adicionada!", variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.userId]
+  );
+
+  const deleteRecurringBill = useCallback(
+    async (id: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          recurringBills: prev.recurringBills.filter((b) => b.id !== id),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("recurring_bills").delete().eq("id", id);
+      }
+    },
+    [persistDemoIfNeeded, state.isDemo]
+  );
+
+  const toggleBillPayment = useCallback(
+    async (billId: string, month: string, amountCents: number) => {
+      const existing = state.billPayments.find((bp) => bp.bill_id === billId && bp.month === month);
+      const nextStatus: "paid" | "pending" = existing?.status === "paid" ? "pending" : "paid";
+      const bp: BillPayment = existing
+        ? { ...existing, status: nextStatus, paid_at: nextStatus === "paid" ? new Date().toISOString() : null }
+        : {
+            id: makeId("bp"),
+            user_id: state.userId,
+            bill_id: billId,
+            month,
+            amount_cents: amountCents,
+            paid_at: new Date().toISOString(),
+            transaction_id: null,
+            status: "paid",
+          };
+
+      setState((prev) => {
+        const others = prev.billPayments.filter((x) => !(x.bill_id === billId && x.month === month));
+        const next = { ...prev, billPayments: [...others, bp] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("bill_payments").upsert(bp, { onConflict: "bill_id,month" });
+      }
+
+      if (nextStatus === "paid") {
+        await awardXpAndCoins("pay_bill", XP_REWARDS.PAY_BILL_ON_TIME, 3, "Conta fixa paga em dia!");
+      }
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.billPayments, state.isDemo, state.userId]
+  );
+
+  const upsertBudgetEnvelope = useCallback(
+    async (categoryId: string, month: string, limitCents: number) => {
+      const existing = state.budgets.find((b) => b.category_id === categoryId && b.month === month);
+      const envelope: BudgetEnvelope = existing
+        ? { ...existing, limit_cents: limitCents }
+        : { id: makeId("bud"), user_id: state.userId, category_id: categoryId, month, limit_cents: limitCents };
+
+      setState((prev) => {
+        const others = prev.budgets.filter((b) => !(b.category_id === categoryId && b.month === month));
+        const next = { ...prev, budgets: [...others, envelope] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("budgets").upsert(envelope, { onConflict: "user_id,category_id,month" });
+      }
+      pushToast({ message: "Envelope atualizado!", variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.budgets, state.isDemo, state.userId]
+  );
+
+  const addInvestmentPlan = useCallback(
+    async (input: Omit<InvestmentPlan, "id" | "user_id">) => {
+      const item: InvestmentPlan = { id: makeId("inv"), user_id: state.userId, ...input };
+      setState((prev) => {
+        const next = { ...prev, investmentPlans: [...prev.investmentPlans, item] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("investment_plans").insert(item);
+      }
+      pushToast({ message: "Plano de investimento salvo!", variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.userId]
+  );
+
+  const deleteInvestmentPlan = useCallback(
+    async (id: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          investmentPlans: prev.investmentPlans.filter((p) => p.id !== id),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("investment_plans").delete().eq("id", id);
+      }
+    },
+    [persistDemoIfNeeded, state.isDemo]
+  );
+
+  const completePaydayRitual = useCallback(async () => {
+    await awardXpAndCoins(
+      "payday_ritual",
+      XP_REWARDS.PAYDAY_RITUAL,
+      20,
+      "Ritual do Pagamento concluído!",
+      "chest"
+    );
+  }, [awardXpAndCoins]);
+
+  const closeCurrentMonth = useCallback(
+    async (params: {
+      month: string;
+      totalIncomeCents: number;
+      totalSpentCents: number;
+      totalSavedCents: number;
+      withinBudget: boolean;
+      goalsMet: boolean;
+    }) => {
+      const transition = evaluateStreakTransition(
+        state.streak.current_months,
+        state.streak.shields_available,
+        params.goalsMet,
+        !params.goalsMet && state.streak.shields_available > 0
+      );
+
+      const closing = {
+        id: makeId("close"),
+        user_id: state.userId,
+        month: params.month,
+        total_income_cents: params.totalIncomeCents,
+        total_spent_cents: params.totalSpentCents,
+        total_saved_cents: params.totalSavedCents,
+        within_budget: params.withinBudget,
+        goals_met: params.goalsMet,
+        closed_at: new Date().toISOString(),
+      };
+
+      const nextStreak = {
+        ...state.streak,
+        current_months: transition.newMonths,
+        best_months: Math.max(state.streak.best_months, transition.newMonths),
+        shields_available: transition.newShields,
+        last_completed_month: params.month,
+      };
+
+      setState((prev) => {
+        const next = {
+          ...prev,
+          streak: nextStreak,
+          monthClosings: [closing, ...prev.monthClosings.filter((c) => c.month !== params.month)],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("month_closings").upsert(closing, { onConflict: "user_id,month" });
+        await supabase.from("streaks").upsert(nextStreak);
+      }
+
+      const xp =
+        (params.withinBudget ? XP_REWARDS.MONTH_WITHIN_BUDGET : 20) +
+        (params.goalsMet ? XP_REWARDS.MET_ALL_GOALS_MONTH : 0);
+
+      playSfx("flame");
+      await awardXpAndCoins(
+        "close_month",
+        xp,
+        params.goalsMet ? 60 : 15,
+        params.goalsMet
+          ? `Mês fechado! Foguinho em ${transition.newMonths} meses!`
+          : transition.shieldConsumed
+            ? "Mês fechado! Escudo protegeu seu foguinho!"
+            : "Mês fechado e registrado!",
+        "chest"
+      );
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, playSfx, state.isDemo, state.streak, state.userId]
+  );
+
+  // Goals
+  const addGoal = useCallback(
+    async (input: AddGoalInput) => {
+      const goal: Goal = {
+        id: makeId("goal"),
+        user_id: state.userId,
+        linked_account_id: input.linked_account_id ?? null,
+        name: input.name.trim(),
+        kind: input.kind,
+        sprite: input.sprite,
+        color: input.color,
+        target_cents: input.target_cents,
+        current_cents: input.current_cents,
+        deadline: input.deadline,
+        monthly_yield_rate: input.monthly_yield_rate,
+        priority: input.priority,
+        claimed_milestones: [],
+        is_completed: input.current_cents >= input.target_cents,
+        created_at: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const next = { ...prev, goals: [goal, ...prev.goals] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("goals").insert(goal);
+      }
+      await awardXpAndCoins(
+        "add_goal",
+        15,
+        10,
+        goal.kind === "debt_boss" ? `Chefão "${goal.name}" invocado!` : `Missão "${goal.name}" criada!`
+      );
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo, state.userId]
+  );
+
+  const deleteGoal = useCallback(
+    async (goalId: string) => {
+      setState((prev) => {
+        const next = { ...prev, goals: prev.goals.filter((g) => g.id !== goalId) };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("goals").delete().eq("id", goalId);
+      }
+      pushToast({ message: "Missão removida.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  const contributeToGoal = useCallback(
+    async (goalId: string, amountCents: number, note?: string) => {
+      const targetGoal = state.goals.find((g) => g.id === goalId);
+      if (!targetGoal || amountCents <= 0) return;
+
+      const nextCurrent = targetGoal.current_cents + amountCents;
+      const nowCompleted = nextCurrent >= targetGoal.target_cents;
+      const contribution = {
+        id: makeId("gc"),
+        user_id: state.userId,
+        goal_id: goalId,
+        transaction_id: null,
+        amount_cents: amountCents,
+        contributed_on: getCurrentDateISO(),
+        note: note ?? null,
+      };
+
+      setState((prev) => {
+        const nextGoals = prev.goals.map((g) =>
+          g.id === goalId ? { ...g, current_cents: nextCurrent, is_completed: nowCompleted } : g
+        );
+        const next: FinanceState = {
+          ...prev,
+          goals: nextGoals,
+          goalContributions: [contribution, ...prev.goalContributions],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("goal_contributions").insert(contribution);
+        await supabase
+          .from("goals")
+          .update({ current_cents: nextCurrent, is_completed: nowCompleted })
+          .eq("id", goalId);
+      }
+
+      if (nowCompleted && !targetGoal.is_completed) {
+        const isBoss = targetGoal.kind === "debt_boss";
+        await awardXpAndCoins(
+          isBoss ? "defeat_boss" : "complete_goal",
+          isBoss ? XP_REWARDS.DEFEAT_DEBT_BOSS : 120,
+          isBoss ? 100 : 80,
+          isBoss
+            ? `CHEFÃO DERROTADO! "${targetGoal.name}" quitada!`
+            : `MISSÃO COMPLETA! "${targetGoal.name}" concluída!`,
+          "chest"
+        );
+      } else {
+        playSfx(targetGoal.kind === "debt_boss" ? "damage" : "coin");
+        await awardXpAndCoins(
+          "goal_contribution",
+          15,
+          8,
+          targetGoal.kind === "debt_boss"
+            ? `Ataque crítico em "${targetGoal.name}"!`
+            : `Aporte registrado em "${targetGoal.name}"!`
+        );
+      }
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, playSfx, state.goals, state.isDemo, state.userId]
+  );
+
+  const claimGoalMilestone = useCallback(
+    async (goalId: string, milestone: number) => {
+      const targetGoal = state.goals.find((g) => g.id === goalId);
+      if (!targetGoal || targetGoal.claimed_milestones.includes(milestone)) return;
+
+      const updatedMilestones = [...targetGoal.claimed_milestones, milestone];
+      const lootPool = [
+        { key: "theme:game-boy", type: "theme" as const, label: "Tema Game Boy Clássico" },
+        { key: "theme:vaporwave", type: "theme" as const, label: "Tema Vaporwave 95" },
+        { key: "mascot:dragon", type: "mascot" as const, label: "Mascote Dragão" },
+        { key: "mascot:kangaroo", type: "mascot" as const, label: "Mascote Canguru" },
+        { key: "mascot:slime", type: "mascot" as const, label: "Mascote Slime" },
+      ];
+      const ownedKeys = new Set(state.inventory.map((i) => i.item_key));
+      const newLoot = lootPool.find((l) => !ownedKeys.has(l.key));
+
+      setState((prev) => {
+        const nextGoals = prev.goals.map((g) =>
+          g.id === goalId ? { ...g, claimed_milestones: updatedMilestones } : g
+        );
+        const nextInventory = newLoot
+          ? [
+              ...prev.inventory,
+              {
+                id: makeId("inv"),
+                user_id: prev.userId,
+                item_key: newLoot.key,
+                item_type: newLoot.type,
+                unlocked_via: `goal_milestone_${milestone}`,
+              },
+            ]
+          : prev.inventory;
+        const next = { ...prev, goals: nextGoals, inventory: nextInventory };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("goals")
+          .update({ claimed_milestones: updatedMilestones })
+          .eq("id", goalId);
+        if (newLoot) {
+          await supabase.from("user_inventory").upsert({
+            user_id: state.userId,
+            item_key: newLoot.key,
+            item_type: newLoot.type,
+            unlocked_via: `goal_milestone_${milestone}`,
+          });
+        }
+      }
+
+      await awardXpAndCoins(
+        "claim_milestone",
+        XP_REWARDS.GOAL_MILESTONE,
+        35,
+        newLoot
+          ? `Baú ${milestone}% aberto! Desbloqueou: ${newLoot.label}!`
+          : `Baú ${milestone}% aberto! +35 moedas!`,
+        "chest"
+      );
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.goals, state.inventory, state.isDemo, state.userId]
+  );
+
+  // Accounts & Bank Connections
+  const addAccount = useCallback(
+    async (input: Omit<Account, "id" | "user_id" | "is_archived">) => {
+      const acc: Account = {
+        id: makeId("acc"),
+        user_id: state.userId,
+        ...input,
+        is_archived: false,
+      };
+      setState((prev) => {
+        const next = { ...prev, accounts: [...prev.accounts, acc] };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("accounts").insert(acc);
+      }
+      pushToast({ message: `Conta "${acc.name}" adicionada!`, variant: "success" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo, state.userId]
+  );
+
+  const deleteAccount = useCallback(
+    async (accountId: string) => {
+      setState((prev) => {
+        const next = { ...prev, accounts: prev.accounts.filter((a) => a.id !== accountId) };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("accounts").update({ is_archived: true }).eq("id", accountId);
+      }
+      pushToast({ message: "Conta arquivada.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  const addBankConnection = useCallback(
+    async (input: {
+      provider: "pluggy" | "meupluggy" | "sandbox" | "manual";
+      institution_name: string;
+      external_item_id?: string | null;
+    }): Promise<BankConnection> => {
+      const conn: BankConnection = {
+        id: makeId("conn"),
+        user_id: state.userId,
+        provider: input.provider,
+        external_item_id: input.external_item_id ?? `sandbox-${Date.now()}`,
+        institution_name: input.institution_name,
+        institution_logo: null,
+        status: "connected",
+        consent_expires_at: new Date(Date.now() + 180 * 86400000).toISOString(),
+        last_synced_at: new Date().toISOString(),
+        error_message: null,
+      };
+
+      const linkedAccount: Account = {
+        id: makeId("acc"),
+        user_id: state.userId,
+        bank_connection_id: conn.id,
+        external_account_id: `ext-${conn.id}`,
+        name: `Conta ${conn.institution_name}`,
+        institution_name: conn.institution_name,
+        type: "checking",
+        balance_cents: input.provider === "sandbox" ? 185000 : 0,
+        color: "#6366F1",
+        sprite: "bank",
+        is_archived: false,
+      };
+
+      setState((prev) => {
+        const next: FinanceState = {
+          ...prev,
+          bankConnections: [conn, ...prev.bankConnections],
+          accounts: [...prev.accounts, linkedAccount],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("bank_connections").insert(conn);
+        await supabase.from("accounts").insert(linkedAccount);
+      }
+
+      await awardXpAndCoins("connect_bank", 25, 15, `${conn.institution_name} conectado!`);
+      return conn;
+    },
+    [awardXpAndCoins, persistDemoIfNeeded, state.isDemo, state.userId]
+  );
+
+  const syncBankConnection = useCallback(
+    async (connectionId: string): Promise<number> => {
+      const conn = state.bankConnections.find((c) => c.id === connectionId);
+      if (!conn) return 0;
+
+      const linkedAcc = state.accounts.find((a) => a.bank_connection_id === connectionId) ?? state.accounts[0];
+      if (!linkedAcc) return 0;
+
+      const response = await fetch("/api/open-finance/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: conn.provider,
+          externalItemId: conn.external_item_id,
+          institutionName: conn.institution_name,
+        }),
+      });
+
+      let importedCount = 0;
+      if (!response.ok) {
+        const errBody = (await response.json().catch(() => ({}))) as { error?: string };
+        pushToast({
+          message: errBody.error ?? "Erro ao sincronizar com a Pluggy.",
+          variant: "warning",
+        });
+        return 0;
+      }
+
+      const data = (await response.json()) as {
+        accounts?: Array<{
+          externalId: string;
+          name: string;
+          type: "checking" | "savings" | "investment" | "credit_card";
+          balanceCents: number;
+        }>;
+        cards?: Array<{
+          externalAccountId: string;
+          name: string;
+          bankName: string;
+          lastFour: string;
+          creditLimitCents: number;
+          closingDay: number;
+          dueDay: number;
+        }>;
+        transactions?: Array<{
+          externalId: string;
+          description: string;
+          amountCents: number;
+          type: "income" | "expense";
+          occurredOn: string;
+        }>;
+      };
+
+      // Update linked account balance(s) from real Pluggy accounts
+      if (data.accounts?.length) {
+        const primaryRealAcc = data.accounts[0];
+        setState((prev) => {
+          const nextAccounts = prev.accounts.map((a) =>
+            a.id === linkedAcc.id
+              ? {
+                  ...a,
+                  name: primaryRealAcc.name || a.name,
+                  balance_cents: primaryRealAcc.balanceCents,
+                  external_account_id: primaryRealAcc.externalId,
+                }
+              : a
+          );
+          const next = { ...prev, accounts: nextAccounts };
+          persistDemoIfNeeded(next);
+          return next;
+        });
+        if (!state.isDemo) {
+          const supabase = createClient();
+          await supabase
+            .from("accounts")
+            .update({
+              name: primaryRealAcc.name || linkedAcc.name,
+              balance_cents: primaryRealAcc.balanceCents,
+              external_account_id: primaryRealAcc.externalId,
+            })
+            .eq("id", linkedAcc.id);
+        }
+      }
+
+      // Auto-register Open Finance credit cards discovered via Pluggy
+      if (data.cards?.length) {
+        const existingKeys = new Set(
+          state.cards.map((c) => `${c.bank_name.toLowerCase()}::${c.last_four}`)
+        );
+        const newCards: CreditCard[] = data.cards
+          .filter((c) => !existingKeys.has(`${c.bankName.toLowerCase()}::${c.lastFour}`))
+          .map((c) => ({
+            id: makeId("card"),
+            user_id: state.userId,
+            account_id: linkedAcc.id,
+            name: c.name,
+            bank_name: c.bankName,
+            last_four: c.lastFour,
+            credit_limit_cents: c.creditLimitCents,
+            closing_day: c.closingDay,
+            due_day: c.dueDay,
+            color: "#7C3AED",
+            sprite: "card",
+            is_open_finance: true,
+            is_archived: false,
+          }));
+
+        if (newCards.length > 0) {
+          setState((prev) => {
+            const next = { ...prev, cards: [...prev.cards, ...newCards] };
+            persistDemoIfNeeded(next);
+            return next;
+          });
+          if (!state.isDemo) {
+            const supabase = createClient();
+            await supabase.from("cards").insert(newCards);
+          }
+          pushToast({
+            message: `${newCards.length} cartão(ões) importado(s) via Open Finance!`,
+            variant: "chest",
+          });
+        }
+      }
+
+      if (data.transactions?.length) {
+        importedCount = await importBankTransactions(linkedAcc.id, data.transactions, "open_finance");
+      }
+
+      const nowIso = new Date().toISOString();
+      setState((prev) => {
+        const next = {
+          ...prev,
+          bankConnections: prev.bankConnections.map((c) =>
+            c.id === connectionId ? { ...c, last_synced_at: nowIso, status: "connected" as const } : c
+          ),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("bank_connections")
+          .update({ last_synced_at: nowIso, status: "connected" })
+          .eq("id", connectionId);
+      }
+
+      if (importedCount === 0) {
+        pushToast({ message: `${conn.institution_name} já está atualizado!`, variant: "info" });
+      }
+      return importedCount;
+    },
+    [
+      importBankTransactions,
+      persistDemoIfNeeded,
+      pushToast,
+      state.accounts,
+      state.bankConnections,
+      state.cards,
+      state.isDemo,
+      state.userId,
+    ]
+  );
+
+  const disconnectBank = useCallback(
+    async (connectionId: string) => {
+      setState((prev) => {
+        const next = {
+          ...prev,
+          bankConnections: prev.bankConnections.filter((c) => c.id !== connectionId),
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("bank_connections").delete().eq("id", connectionId);
+      }
+      pushToast({ message: "Conexão bancária removida.", variant: "info" });
+    },
+    [persistDemoIfNeeded, pushToast, state.isDemo]
+  );
+
+  // Gamification shop
+  const buyStreakShield = useCallback(async (): Promise<boolean> => {
+    const COST = 100;
+    if (state.profile.coins < COST) {
+      playSfx("error");
+      pushToast({ message: `Precisa de ${COST} moedas para comprar um Escudo!`, variant: "warning" });
+      return false;
+    }
+
+    const nextCoins = state.profile.coins - COST;
+    const nextShields = state.streak.shields_available + 1;
+
+    setState((prev) => {
+      const next: FinanceState = {
+        ...prev,
+        profile: { ...prev.profile, coins: nextCoins },
+        streak: { ...prev.streak, shields_available: nextShields },
+      };
+      persistDemoIfNeeded(next);
+      return next;
+    });
+
+    if (!state.isDemo) {
+      const supabase = createClient();
+      await supabase.from("profiles").update({ coins: nextCoins }).eq("id", state.userId);
+      await supabase.from("streaks").update({ shields_available: nextShields }).eq("user_id", state.userId);
+    }
+
+    playSfx("chest");
+    pushToast({ message: "Escudo de Foguinho equipado!", variant: "chest" });
+    return true;
+  }, [persistDemoIfNeeded, playSfx, pushToast, state.isDemo, state.profile.coins, state.streak.shields_available, state.userId]);
+
+  const buyCosmeticItem = useCallback(
+    async (
+      itemKey: string,
+      itemType: "theme" | "mascot" | "pattern",
+      costCoins: number
+    ): Promise<boolean> => {
+      if (state.inventory.some((i) => i.item_key === itemKey)) return true;
+      if (state.profile.coins < costCoins) {
+        playSfx("error");
+        pushToast({ message: `Faltam moedas! Custa ${costCoins} moedas.`, variant: "warning" });
+        return false;
+      }
+
+      const nextCoins = state.profile.coins - costCoins;
+      const newItem = {
+        id: makeId("inv"),
+        user_id: state.userId,
+        item_key: itemKey,
+        item_type: itemType,
+        unlocked_via: "shop",
+      };
+
+      setState((prev) => {
+        const next: FinanceState = {
+          ...prev,
+          profile: { ...prev.profile, coins: nextCoins },
+          inventory: [...prev.inventory, newItem],
+        };
+        persistDemoIfNeeded(next);
+        return next;
+      });
+
+      if (!state.isDemo) {
+        const supabase = createClient();
+        await supabase.from("profiles").update({ coins: nextCoins }).eq("id", state.userId);
+        await supabase.from("user_inventory").upsert(newItem);
+      }
+
+      playSfx("chest");
+      pushToast({ message: "Item cosmético desbloqueado!", variant: "chest" });
+      return true;
+    },
+    [persistDemoIfNeeded, playSfx, pushToast, state.inventory, state.isDemo, state.profile.coins, state.userId]
+  );
+
+  const loadSampleData = useCallback(async () => {
+    const sample = buildDemoFinanceState(state.userId, state.email);
+    if (state.isDemo) {
+      setState(sample);
+      persistDemoIfNeeded(sample);
+      pushToast({ message: "Dados de exemplo restaurados!", variant: "chest" });
+      return;
+    }
+
+    // For real Supabase users: seed accounts, cards, purchases, installments, bills, goals
+    const supabase = createClient();
+    const catByName = new Map(state.categories.map((c) => [c.name, c.id]));
+    const firstAccId = makeId("acc");
+    const secondAccId = makeId("acc");
+    const cardId = makeId("card");
+    const purchaseId = makeId("pur");
+    const currentMonth = getCurrentMonthKey();
+
+    await supabase.from("accounts").insert([
+      { id: firstAccId, user_id: state.userId, name: "Conta Principal", institution_name: "Nubank", type: "checking", balance_cents: 428000, color: "#8B5CF6", sprite: "bank" },
+      { id: secondAccId, user_id: state.userId, name: "Caixinha Loja", institution_name: "Banco Inter", type: "investment", balance_cents: 795000, color: "#F97316", sprite: "chest" },
+    ]);
+
+    await supabase.from("cards").insert({
+      id: cardId,
+      user_id: state.userId,
+      name: "Nubank Principal",
+      bank_name: "Nubank",
+      last_four: "4829",
+      credit_limit_cents: 500000,
+      closing_day: 25,
+      due_day: 3,
+      color: "#7C3AED",
+      sprite: "card",
+    });
+
+    const plan = generateInstallmentPlan({
+      installmentCents: 15000,
+      installmentCount: 3,
+      purchaseDateISO: getCurrentDateISO(),
+      closingDay: 25,
+      userLabel: "Fone Bluetooth novo",
+    });
+
+    await supabase.from("card_purchases").insert({
+      id: purchaseId,
+      user_id: state.userId,
+      card_id: cardId,
+      category_id: catByName.get("Eletrônicos") ?? null,
+      user_label: "Fone Bluetooth novo",
+      total_amount_cents: plan.totalCents,
+      installment_count: 3,
+      purchased_on: getCurrentDateISO(),
+    });
+
+    await supabase.from("card_installments").insert(
+      plan.installments.map((inst) => ({
+        user_id: state.userId,
+        card_id: cardId,
+        purchase_id: purchaseId,
+        installment_number: inst.number,
+        total_installments: inst.total,
+        billing_month: inst.billingMonth,
+        amount_cents: inst.amountCents,
+        status: "planned",
+      }))
+    );
+
+    await supabase.from("incomes").insert({
+      user_id: state.userId,
+      name: "Salário Mensal",
+      amount_cents: 650000,
+      expected_day: 5,
+      is_recurring: true,
+    });
+
+    await supabase.from("recurring_bills").insert([
+      { user_id: state.userId, category_id: catByName.get("Moradia") ?? null, name: "Aluguel", amount_cents: 165000, due_day: 7, match_keyword: "ALUGUEL" },
+      { user_id: state.userId, category_id: catByName.get("Assinaturas") ?? null, name: "Internet Fibra", amount_cents: 11990, due_day: 20, match_keyword: "FIBRA" },
+    ]);
+
+    await supabase.from("goals").insert([
+      {
+        user_id: state.userId,
+        linked_account_id: secondAccId,
+        name: "Abrir a Loja",
+        kind: "savings",
+        sprite: "shop",
+        color: "#F59E0B",
+        target_cents: 3000000,
+        current_cents: 1230000,
+        deadline: `${Number(currentMonth.slice(0, 4)) + 2}-${currentMonth.slice(5, 7)}-28`,
+        monthly_yield_rate: 0.008,
+        priority: "high",
+      },
+    ]);
+
+    await supabase.from("transactions").insert([
+      {
+        user_id: state.userId,
+        account_id: firstAccId,
+        bank_description: "PIX ENVIADO MARIA C S",
+        user_label: null,
+        amount_cents: 8500,
+        type: "expense",
+        occurred_on: getCurrentDateISO(),
+        is_labeled: false,
+      },
+    ]);
+
+    await refreshFromServer();
+    pushToast({ message: "Dados de exemplo carregados na sua conta!", variant: "chest" });
+  }, [persistDemoIfNeeded, pushToast, refreshFromServer, state.categories, state.email, state.isDemo, state.userId]);
+
+  const signOut = useCallback(async () => {
+    if (typeof document !== "undefined") {
+      document.cookie = "financee_demo=; path=/; max-age=0";
+    }
+    const supabase = createClient();
+    await supabase.auth.signOut();
+    if (typeof window !== "undefined") {
+      window.location.href = "/login";
+    }
+  }, []);
+
+  const value = useMemo<FinanceContextValue>(
+    () => ({
+      state,
+      loading,
+      toasts,
+      dismissToast,
+      pushToast,
+      refreshFromServer,
+      togglePrivacyMode,
+      updateProfile,
+      updateLayout,
+      saveThemeToCloud,
+      addTransaction,
+      labelTransaction,
+      splitTransaction,
+      deleteTransaction,
+      createLabelRule,
+      deleteLabelRule,
+      importBankTransactions,
+      addCard,
+      deleteCard,
+      addCardPurchase,
+      deleteCardPurchase,
+      reconcileInstallment,
+      markInstallmentPaid,
+      addIncome,
+      deleteIncome,
+      addRecurringBill,
+      deleteRecurringBill,
+      toggleBillPayment,
+      upsertBudgetEnvelope,
+      addInvestmentPlan,
+      deleteInvestmentPlan,
+      completePaydayRitual,
+      closeCurrentMonth,
+      addGoal,
+      deleteGoal,
+      contributeToGoal,
+      claimGoalMilestone,
+      addAccount,
+      deleteAccount,
+      addBankConnection,
+      syncBankConnection,
+      disconnectBank,
+      buyStreakShield,
+      buyCosmeticItem,
+      loadSampleData,
+      signOut,
+    }),
+    [
+      state,
+      loading,
+      toasts,
+      dismissToast,
+      pushToast,
+      refreshFromServer,
+      togglePrivacyMode,
+      updateProfile,
+      updateLayout,
+      saveThemeToCloud,
+      addTransaction,
+      labelTransaction,
+      splitTransaction,
+      deleteTransaction,
+      createLabelRule,
+      deleteLabelRule,
+      importBankTransactions,
+      addCard,
+      deleteCard,
+      addCardPurchase,
+      deleteCardPurchase,
+      reconcileInstallment,
+      markInstallmentPaid,
+      addIncome,
+      deleteIncome,
+      addRecurringBill,
+      deleteRecurringBill,
+      toggleBillPayment,
+      upsertBudgetEnvelope,
+      addInvestmentPlan,
+      deleteInvestmentPlan,
+      completePaydayRitual,
+      closeCurrentMonth,
+      addGoal,
+      deleteGoal,
+      contributeToGoal,
+      claimGoalMilestone,
+      addAccount,
+      deleteAccount,
+      addBankConnection,
+      syncBankConnection,
+      disconnectBank,
+      buyStreakShield,
+      buyCosmeticItem,
+      loadSampleData,
+      signOut,
+    ]
+  );
+
+  return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
+}
+
+export function useFinance() {
+  const ctx = useContext(FinanceContext);
+  if (!ctx) {
+    throw new Error("useFinance deve ser usado dentro de FinanceProvider");
+  }
+  return ctx;
+}
