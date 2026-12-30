@@ -27,7 +27,7 @@ import { calculateMonthlyPlanSummary } from "@/lib/domain/budget";
 import { calculateGoalPlan } from "@/lib/domain/goals";
 import { getFlameStage } from "@/lib/domain/gamification";
 import { getBestPurchaseDay } from "@/lib/domain/installments";
-import type { Goal, Priority, WidgetKey } from "@/types/finance";
+import type { Account, Goal, Priority, WidgetKey } from "@/types/finance";
 
 const DEFAULT_WIDGET_ORDER: readonly WidgetKey[] = [
   "treasury",
@@ -758,6 +758,7 @@ export default function HomePage() {
     switch (widgetKey) {
       case "treasury": {
         const isPositiveVar = monthNetVariationCents >= 0;
+        const instKeys = Object.keys(accountsByInstitution).sort();
         
         return (
           <PixelCard key="treasury" variant="hero" padding="md" className="space-y-3">
@@ -818,7 +819,7 @@ export default function HomePage() {
                         </span>
                       </div>
                       <div>
-                        <PixelBadge variant={isPositive ? "income" : "expense}">
+                        <PixelBadge variant={isPositive ? "income" : "expense"}>
                           {formatBRL(inst.totalCents)}
                         </PixelBadge>
                       </div>
