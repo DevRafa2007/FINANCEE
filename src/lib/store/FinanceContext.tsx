@@ -46,6 +46,82 @@ import type {
 } from "@/types/finance";
 
 const DEMO_STORAGE_KEY = "financee_demo_state_v2";
+const THEME_STORAGE_KEY = "financee_theme_v2";
+const USER_CACHE_PREFIX = "financee_user_cache_v1_";
+
+interface UserCachePayload {
+  savedAt: number;
+  state: FinanceState;
+}
+
+function readUserCache(userId: string): FinanceState | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`${USER_CACHE_PREFIX}${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserCachePayload> | FinanceState;
+    const candidate =
+      parsed && typeof parsed === "object" && "state" in parsed && parsed.state
+        ? (parsed as UserCachePayload).state
+        : (parsed as FinanceState);
+    if (
+      candidate &&
+      candidate.userId === userId &&
+      Array.isArray(candidate.accounts) &&
+      Array.isArray(candidate.transactions)
+    ) {
+      return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeById<T extends { id: string }>(server: T[], local: T[]): T[] {
+  const safeServer = Array.isArray(server) ? server : [];
+  const safeLocal = Array.isArray(local) ? local : [];
+  const seen = new Set(safeServer.map((item) => item?.id).filter(Boolean));
+  const extras = safeLocal.filter(
+    (item) => item && typeof item.id === "string" && item.id && !seen.has(item.id)
+  );
+  return [...safeServer, ...extras];
+}
+
+/**
+ * Merge data loaded from Supabase with the local cache. Server rows always win
+ * for items with the same id, but anything that was created locally and failed
+ * to reach Supabase (or hasn't synced yet) is preserved instead of vanishing
+ * after a page refresh.
+ */
+function mergeFinanceStates(server: FinanceState, local: FinanceState): FinanceState {
+  if (!local || local.userId !== server.userId) return server;
+  return {
+    ...server,
+    isDemo: false,
+    layout: local.layout?.widgets?.length ? local.layout : server.layout,
+    bankConnections: mergeById(server.bankConnections, local.bankConnections),
+    accounts: mergeById(server.accounts, local.accounts),
+    categories: mergeById(server.categories, local.categories),
+    labelRules: mergeById(server.labelRules, local.labelRules),
+    transactions: mergeById(server.transactions, local.transactions).sort((a, b) =>
+      String(b.occurred_on ?? "").localeCompare(String(a.occurred_on ?? ""))
+    ),
+    cards: mergeById(server.cards, local.cards),
+    cardPurchases: mergeById(server.cardPurchases, local.cardPurchases),
+    cardInstallments: mergeById(server.cardInstallments, local.cardInstallments),
+    incomes: mergeById(server.incomes, local.incomes),
+    recurringBills: mergeById(server.recurringBills, local.recurringBills),
+    billPayments: mergeById(server.billPayments, local.billPayments),
+    budgets: mergeById(server.budgets, local.budgets),
+    investmentPlans: mergeById(server.investmentPlans, local.investmentPlans),
+    monthClosings: mergeById(server.monthClosings, local.monthClosings),
+    goals: mergeById(server.goals, local.goals),
+    goalContributions: mergeById(server.goalContributions, local.goalContributions),
+    inventory: mergeById(server.inventory, local.inventory),
+    achievements: mergeById(server.achievements, local.achievements),
+  };
+}
 
 export interface ToastNotice {
   id: string;
@@ -107,6 +183,8 @@ interface AddGoalInput {
 interface FinanceContextValue {
   state: FinanceState;
   loading: boolean;
+  bankFilter: string;
+  setBankFilter: (bank: string) => void;
   toasts: ToastNotice[];
   dismissToast: (id: string) => void;
   pushToast: (toast: Omit<ToastNotice, "id">) => void;
@@ -224,10 +302,28 @@ const DEFAULT_CATEGORIES_SEED = [
 ] as const;
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
-  const { setTokens, playSfx } = useTheme();
+  const { setTokens, playSfx, tokens, themeName } = useTheme();
   const [state, setState] = useState<FinanceState>(() => buildDemoFinanceState());
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+  const [bankFilter, setBankFilterState] = useState<string>("all");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const saved = window.localStorage.getItem("financee_bank_filter_v1");
+      if (saved) setBankFilterState(saved);
+    } catch {
+      // ignore
+    }
+  }, []);
+  const setBankFilter = useCallback((bank: string) => {
+    setBankFilterState(bank);
+    try {
+      window.localStorage.setItem("financee_bank_filter_v1", bank);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   // Always keep a synchronous reference to the latest state so sequential
   // multi-bank syncs never operate on stale data.
@@ -347,7 +443,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             try {
               const parsed = JSON.parse(raw) as FinanceState;
               if (parsed && parsed.profile && Array.isArray(parsed.accounts)) {
-                setState({ ...parsed, isDemo: true });
+                const hydrated = { ...parsed, isDemo: true };
+                stateRef.current = hydrated;
+                setState(hydrated);
                 setLoading(false);
                 return;
               }
@@ -357,6 +455,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           }
         }
         const fresh = buildDemoFinanceState();
+        stateRef.current = fresh;
         setState(fresh);
         persistDemoIfNeeded(fresh);
         setLoading(false);
@@ -456,11 +555,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (themeRes.data?.tokens) {
         const parsedTheme = ThemeTokensSchema.safeParse(themeRes.data.tokens);
         if (parsedTheme.success) {
-          setTokens(parsedTheme.data, themeRes.data.name || "Personalizado");
+          // Never override a theme customized on this device; the local theme
+          // is automatically pushed back to the cloud by the sync effect below.
+          let hasLocalTheme = false;
+          if (typeof window !== "undefined") {
+            try {
+              hasLocalTheme = Boolean(window.localStorage.getItem(THEME_STORAGE_KEY));
+            } catch {
+              hasLocalTheme = false;
+            }
+          }
+          if (!hasLocalTheme) {
+            setTokens(parsedTheme.data, themeRes.data.name || "Personalizado");
+          }
         }
       }
 
-      setState({
+      const serverState: FinanceState = {
         ...base,
         isDemo: false,
         profile: profileRes.data ?? base.profile,
@@ -487,9 +598,27 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         streak: streakRes.data ?? base.streak,
         inventory: invRes.data ?? [],
         achievements: achRes.data ?? [],
-      });
+      };
+
+      const cached = readUserCache(user.id);
+      const mergedState = cached ? mergeFinanceStates(serverState, cached) : serverState;
+      stateRef.current = mergedState;
+      setState(mergedState);
     } catch (err) {
       console.error("Erro ao carregar dados do FINANCEE:", err);
+      // Fall back to local cache if available so the app never opens empty
+      try {
+        const supabase = createClient();
+        const { data: authData } = await supabase.auth.getUser();
+        const cached = authData.user ? readUserCache(authData.user.id) : null;
+        if (cached) {
+          stateRef.current = cached;
+          setState(cached);
+          return;
+        }
+      } catch {
+        // ignore
+      }
       pushToast({ message: "Erro ao sincronizar dados. Tente novamente.", variant: "warning" });
     } finally {
       setLoading(false);
@@ -499,6 +628,59 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshFromServer();
   }, [refreshFromServer]);
+
+  // Keep a local mirror of the full state for ALL users (demo and logged-in).
+  // On load it is merged back with Supabase data, so a failed/slow cloud write
+  // (card purchases, installments, transactions, etc.) never makes data vanish.
+  useEffect(() => {
+    if (loading || typeof window === "undefined") return;
+    if (state.isDemo || !state.userId) return;
+    try {
+      const payload: UserCachePayload = { savedAt: Date.now(), state };
+      window.localStorage.setItem(
+        `${USER_CACHE_PREFIX}${state.userId}`,
+        JSON.stringify(payload)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [state, loading]);
+
+  // Auto-save theme customization to the cloud (debounced) for logged-in users.
+  useEffect(() => {
+    if (loading || state.isDemo || !state.userId) return;
+    const userId = state.userId;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const supabase = createClient();
+          const { data: existing } = await supabase
+            .from("user_themes")
+            .select("id")
+            .eq("user_id", userId)
+            .eq("is_active", true)
+            .limit(1)
+            .maybeSingle();
+          if (existing) {
+            await supabase
+              .from("user_themes")
+              .update({ name: themeName, tokens, updated_at: new Date().toISOString() })
+              .eq("id", existing.id);
+          } else {
+            await supabase.from("user_themes").insert({
+              user_id: userId,
+              name: themeName,
+              is_active: true,
+              tokens,
+            });
+          }
+        } catch {
+          // Local theme is still saved in localStorage
+        }
+      })();
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [tokens, themeName, loading, state.isDemo, state.userId]);
 
   const togglePrivacyMode = useCallback(async () => {
     setState((prev) => {
@@ -587,10 +769,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const addTransaction = useCallback(
     async (input: AddTransactionInput) => {
+      const current = stateRef.current;
       const id = makeId("tx");
       const tx: Transaction = {
         id,
-        user_id: state.userId,
+        user_id: current.userId,
         account_id: input.account_id,
         category_id: input.category_id,
         external_transaction_id: null,
@@ -608,31 +791,37 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         is_labeled: Boolean(input.user_label?.trim()),
       };
 
-      setState((prev) => {
-        const delta =
-          tx.type === "income" ? tx.amount_cents : tx.type === "expense" ? -tx.amount_cents : 0;
+      const delta =
+        tx.type === "income" ? tx.amount_cents : tx.type === "expense" ? -tx.amount_cents : 0;
+      const next = applyState((prev) => {
         const nextAccounts = prev.accounts.map((a) =>
           a.id === tx.account_id ? { ...a, balance_cents: a.balance_cents + delta } : a
         );
-        const next: FinanceState = {
+        const merged: FinanceState = {
           ...prev,
           accounts: nextAccounts,
           transactions: [tx, ...prev.transactions],
         };
-        persistDemoIfNeeded(next);
-        return next;
+        persistDemoIfNeeded(merged);
+        return merged;
       });
 
-      if (!state.isDemo) {
+      if (!next.isDemo) {
         const supabase = createClient();
-        await supabase.from("transactions").insert(tx);
+        const { error: txError } = await supabase.from("transactions").insert(tx);
+        if (txError) {
+          console.error("Erro ao salvar transação:", txError.message);
+          pushToast({
+            message: "Lançamento salvo neste dispositivo, mas houve erro ao salvar na nuvem.",
+            variant: "warning",
+          });
+        }
         if (tx.account_id && tx.type !== "transfer") {
-          const targetAcc = state.accounts.find((a) => a.id === tx.account_id);
+          const targetAcc = next.accounts.find((a) => a.id === tx.account_id);
           if (targetAcc) {
-            const delta = tx.type === "income" ? tx.amount_cents : -tx.amount_cents;
             await supabase
               .from("accounts")
-              .update({ balance_cents: targetAcc.balance_cents + delta })
+              .update({ balance_cents: targetAcc.balance_cents })
               .eq("id", targetAcc.id);
           }
         }
@@ -645,7 +834,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         "Lançamento registrado!"
       );
     },
-    [awardXpAndCoins, persistDemoIfNeeded, state.accounts, state.isDemo, state.userId]
+    [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
   );
 
   const labelTransaction = useCallback(
@@ -838,11 +1027,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }>,
       source: "open_finance" | "ofx_csv" = "ofx_csv"
     ): Promise<number> => {
+      const current = stateRef.current;
       const existingExtIds = new Set(
-        state.transactions.map((t) => t.external_transaction_id).filter(Boolean)
+        current.transactions.map((t) => t.external_transaction_id).filter(Boolean)
       );
 
-      const rulesForMatcher = state.labelRules.map((r) => ({
+      const rulesForMatcher = current.labelRules.map((r) => ({
         matchPattern: r.match_pattern,
         matchType: r.match_type,
         targetLabel: r.target_label,
@@ -853,10 +1043,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const newTxs: Transaction[] = [];
       for (const item of items) {
         if (existingExtIds.has(item.externalId)) continue;
+        existingExtIds.add(item.externalId);
         const matched = applyLabelRules(item.description, rulesForMatcher);
         newTxs.push({
           id: makeId("tx"),
-          user_id: state.userId,
+          user_id: current.userId,
           account_id: accountId,
           category_id: matched?.categoryId ?? null,
           external_transaction_id: item.externalId,
@@ -877,18 +1068,25 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       if (newTxs.length === 0) return 0;
 
-      setState((prev) => {
-        const next: FinanceState = {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
           ...prev,
           transactions: [...newTxs, ...prev.transactions],
         };
-        persistDemoIfNeeded(next);
-        return next;
+        persistDemoIfNeeded(merged);
+        return merged;
       });
 
-      if (!state.isDemo) {
+      if (!next.isDemo) {
         const supabase = createClient();
-        await supabase.from("transactions").insert(newTxs);
+        const { error } = await supabase.from("transactions").insert(newTxs);
+        if (error) {
+          console.error("Erro ao salvar transações importadas:", error.message);
+          pushToast({
+            message: "Importado neste dispositivo, mas houve erro ao salvar na nuvem.",
+            variant: "warning",
+          });
+        }
       }
 
       await awardXpAndCoins(
@@ -900,14 +1098,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       return newTxs.length;
     },
-    [
-      awardXpAndCoins,
-      persistDemoIfNeeded,
-      state.isDemo,
-      state.labelRules,
-      state.transactions,
-      state.userId,
-    ]
+    [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
   );
 
   // Cards & Installments
@@ -958,7 +1149,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const addCardPurchase = useCallback(
     async (input: AddCardPurchaseInput) => {
-      const card = state.cards.find((c) => c.id === input.card_id);
+      const current = stateRef.current;
+      const card = current.cards.find((c) => c.id === input.card_id);
       if (!card) return;
 
       const plan = generateInstallmentPlan({
@@ -973,7 +1165,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const purchaseId = makeId("pur");
       const purchase: CardPurchase = {
         id: purchaseId,
-        user_id: state.userId,
+        user_id: current.userId,
         card_id: card.id,
         category_id: input.category_id,
         user_label: input.user_label.trim(),
@@ -986,7 +1178,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       const installments: CardInstallment[] = plan.installments.map((inst) => ({
         id: makeId("inst"),
-        user_id: state.userId,
+        user_id: current.userId,
         card_id: card.id,
         purchase_id: purchaseId,
         installment_number: inst.number,
@@ -997,20 +1189,34 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         reconciled_transaction_id: null,
       }));
 
-      setState((prev) => {
-        const next: FinanceState = {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
           ...prev,
           cardPurchases: [purchase, ...prev.cardPurchases],
           cardInstallments: [...prev.cardInstallments, ...installments],
         };
-        persistDemoIfNeeded(next);
-        return next;
+        persistDemoIfNeeded(merged);
+        return merged;
       });
 
-      if (!state.isDemo) {
+      if (!next.isDemo) {
         const supabase = createClient();
-        await supabase.from("card_purchases").insert(purchase);
-        await supabase.from("card_installments").insert(installments);
+        const { error: purchaseError } = await supabase
+          .from("card_purchases")
+          .insert(purchase);
+        const { error: installmentsError } = await supabase
+          .from("card_installments")
+          .insert(installments);
+        if (purchaseError || installmentsError) {
+          console.error(
+            "Erro ao salvar parcelamento na nuvem:",
+            purchaseError?.message ?? installmentsError?.message
+          );
+          pushToast({
+            message: "Parcelamento salvo neste dispositivo, mas houve erro ao salvar na nuvem.",
+            variant: "warning",
+          });
+        }
       }
 
       await awardXpAndCoins(
@@ -1020,7 +1226,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         `${purchase.user_label} lançado em ${purchase.installment_count}x!`
       );
     },
-    [awardXpAndCoins, persistDemoIfNeeded, state.cards, state.isDemo, state.userId]
+    [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
   );
 
   const deleteCardPurchase = useCallback(
@@ -1707,6 +1913,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           creditLimitCents: number;
           closingDay: number;
           dueDay: number;
+          balanceCents?: number;
         }>;
         transactions?: Array<{
           externalId: string;
@@ -1813,32 +2020,191 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         fallbackAccountId = baseAccount.id;
       }
 
-      // Auto-register Open Finance credit cards discovered via Pluggy,
-      // linking each card to its matching account.
-      const existingCardKeys = new Set(
-        current.cards.map((c) => `${c.bank_name.toLowerCase()}::${c.last_four}`)
-      );
+      // Auto-register AND update Open Finance credit cards discovered via Pluggy.
+      // Multiple cards of the same bank (e.g. Inter Black + cartão digital) are
+      // kept separate by using name/lastFour, and existing cards have their
+      // limit / closing / due days refreshed on every sync.
+      const normCardName = (value: string) =>
+        value.toLowerCase().replace(/\s+/g, " ").trim();
+      const workingCards = [...current.cards];
+      const cardsToPersist = new Map<string, CreditCard>();
       const newCards: CreditCard[] = [];
+      const cardIdByExternalAccountId = new Map<string, string>();
+
       for (const c of data.cards ?? []) {
-        const key = `${c.bankName.toLowerCase()}::${c.lastFour}`;
-        if (existingCardKeys.has(key)) continue;
-        existingCardKeys.add(key);
-        newCards.push({
-          id: makeId("card"),
-          user_id: current.userId,
-          account_id:
-            accountIdByExternalId.get(c.externalAccountId) ?? fallbackAccountId ?? null,
-          name: c.name,
-          bank_name: c.bankName,
-          last_four: c.lastFour,
-          credit_limit_cents: c.creditLimitCents,
-          closing_day: c.closingDay,
-          due_day: c.dueDay,
-          color: "#7C3AED",
-          sprite: "card",
-          is_open_finance: true,
-          is_archived: false,
-        });
+        const bankLower = c.bankName.toLowerCase();
+        const nameNorm = normCardName(c.name);
+        const linkedAccountId =
+          accountIdByExternalId.get(c.externalAccountId) ?? fallbackAccountId ?? null;
+
+        let match = workingCards.find(
+          (card) =>
+            card.is_open_finance &&
+            card.bank_name.toLowerCase() === bankLower &&
+            ((c.lastFour !== "0000" && card.last_four === c.lastFour) ||
+              (c.lastFour === "0000" && normCardName(card.name) === nameNorm))
+        );
+
+        if (!match) {
+          const duplicate = workingCards.find(
+            (card) =>
+              card.bank_name.toLowerCase() === bankLower &&
+              card.last_four === c.lastFour &&
+              normCardName(card.name) === nameNorm
+          );
+          if (duplicate) {
+            cardIdByExternalAccountId.set(c.externalAccountId, duplicate.id);
+            continue;
+          }
+          const created: CreditCard = {
+            id: makeId("card"),
+            user_id: current.userId,
+            account_id: linkedAccountId,
+            name: c.name || `Cartão ${c.bankName}`,
+            bank_name: c.bankName,
+            last_four: c.lastFour || "0000",
+            credit_limit_cents: c.creditLimitCents,
+            closing_day: c.closingDay,
+            due_day: c.dueDay,
+            color: "#7C3AED",
+            sprite: "card",
+            is_open_finance: true,
+            is_archived: false,
+          };
+          workingCards.push(created);
+          newCards.push(created);
+          cardIdByExternalAccountId.set(c.externalAccountId, created.id);
+          match = created;
+        }
+
+        if (match && !newCards.includes(match)) {
+          const updated: CreditCard = {
+            ...match,
+            account_id: linkedAccountId ?? match.account_id,
+            name: c.name || match.name,
+            bank_name: c.bankName || match.bank_name,
+            last_four: c.lastFour || match.last_four,
+            credit_limit_cents:
+              c.creditLimitCents > 0 ? c.creditLimitCents : match.credit_limit_cents,
+            closing_day: c.closingDay || match.closing_day,
+            due_day: c.dueDay || match.due_day,
+            is_archived: false,
+          };
+          const idx = workingCards.findIndex((card) => card.id === match!.id);
+          if (idx >= 0) workingCards[idx] = updated;
+          cardsToPersist.set(updated.id, updated);
+          cardIdByExternalAccountId.set(c.externalAccountId, updated.id);
+        }
+      }
+
+      // Reflect the real Open Finance invoice balance on each card as a single
+      // managed "Fatura atual" purchase/installment so used limit and current
+      // invoice data match the bank.
+      const INVOICE_DESC = "__open_finance_invoice__";
+      const currentMonthKey = getCurrentMonthKey();
+      let workingPurchases = [...current.cardPurchases];
+      let workingInstallments = [...current.cardInstallments];
+      const purchasesToPersist = new Map<string, CardPurchase>();
+      const installmentsToPersist = new Map<string, CardInstallment>();
+      const purchaseIdsToDelete = new Set<string>();
+      const installmentIdsToDelete = new Set<string>();
+
+      for (const c of data.cards ?? []) {
+        const cardId = cardIdByExternalAccountId.get(c.externalAccountId);
+        if (!cardId) continue;
+        const balanceCents = Math.max(0, Math.round(c.balanceCents ?? 0));
+        const existingPurchase = workingPurchases.find(
+          (p) => p.card_id === cardId && p.bank_description === INVOICE_DESC
+        );
+
+        if (balanceCents > 0) {
+          if (existingPurchase) {
+            const updatedPurchase: CardPurchase = {
+              ...existingPurchase,
+              total_amount_cents: balanceCents,
+              installment_count: 1,
+              purchased_on: `${currentMonthKey}-01`,
+            };
+            workingPurchases = workingPurchases.map((p) =>
+              p.id === updatedPurchase.id ? updatedPurchase : p
+            );
+            purchasesToPersist.set(updatedPurchase.id, updatedPurchase);
+            const existingInst = workingInstallments.find(
+              (i) => i.purchase_id === existingPurchase.id
+            );
+            if (existingInst) {
+              const updatedInst: CardInstallment = {
+                ...existingInst,
+                installment_number: 1,
+                total_installments: 1,
+                billing_month: currentMonthKey,
+                amount_cents: balanceCents,
+                status: existingInst.status === "paid" ? "paid" : "planned",
+              };
+              workingInstallments = workingInstallments.map((i) =>
+                i.id === updatedInst.id ? updatedInst : i
+              );
+              installmentsToPersist.set(updatedInst.id, updatedInst);
+            } else {
+              const inst: CardInstallment = {
+                id: makeId("inst"),
+                user_id: current.userId,
+                card_id: cardId,
+                purchase_id: existingPurchase.id,
+                installment_number: 1,
+                total_installments: 1,
+                billing_month: currentMonthKey,
+                amount_cents: balanceCents,
+                status: "planned",
+                reconciled_transaction_id: null,
+              };
+              workingInstallments.push(inst);
+              installmentsToPersist.set(inst.id, inst);
+            }
+          } else {
+            const purchase: CardPurchase = {
+              id: makeId("pur"),
+              user_id: current.userId,
+              card_id: cardId,
+              category_id: null,
+              user_label: "Fatura atual (Open Finance)",
+              bank_description: INVOICE_DESC,
+              total_amount_cents: balanceCents,
+              installment_count: 1,
+              purchased_on: `${currentMonthKey}-01`,
+              notes: null,
+            };
+            const inst: CardInstallment = {
+              id: makeId("inst"),
+              user_id: current.userId,
+              card_id: cardId,
+              purchase_id: purchase.id,
+              installment_number: 1,
+              total_installments: 1,
+              billing_month: currentMonthKey,
+              amount_cents: balanceCents,
+              status: "planned",
+              reconciled_transaction_id: null,
+            };
+            workingPurchases.push(purchase);
+            workingInstallments.push(inst);
+            purchasesToPersist.set(purchase.id, purchase);
+            installmentsToPersist.set(inst.id, inst);
+          }
+        } else if (existingPurchase) {
+          purchaseIdsToDelete.add(existingPurchase.id);
+          purchasesToPersist.delete(existingPurchase.id);
+          workingPurchases = workingPurchases.filter((p) => p.id !== existingPurchase.id);
+          for (const inst of workingInstallments.filter(
+            (i) => i.purchase_id === existingPurchase.id
+          )) {
+            installmentIdsToDelete.add(inst.id);
+            installmentsToPersist.delete(inst.id);
+          }
+          workingInstallments = workingInstallments.filter(
+            (i) => i.purchase_id !== existingPurchase.id
+          );
+        }
       }
 
       // Import all transactions at once, mapped to the correct account.
@@ -1888,10 +2254,27 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const next = applyState((prev) => {
         const accountsById = new Map(prev.accounts.map((a) => [a.id, a]));
         accountsToPersist.forEach((acc, id) => accountsById.set(id, acc));
+
+        const cardsById = new Map(prev.cards.map((c) => [c.id, c]));
+        cardsToPersist.forEach((card, id) => cardsById.set(id, card));
+        for (const card of newCards) {
+          if (!cardsById.has(card.id)) cardsById.set(card.id, card);
+        }
+
+        const purchasesById = new Map(prev.cardPurchases.map((p) => [p.id, p]));
+        purchaseIdsToDelete.forEach((id) => purchasesById.delete(id));
+        purchasesToPersist.forEach((p, id) => purchasesById.set(id, p));
+
+        const installmentsById = new Map(prev.cardInstallments.map((i) => [i.id, i]));
+        installmentIdsToDelete.forEach((id) => installmentsById.delete(id));
+        installmentsToPersist.forEach((inst, id) => installmentsById.set(id, inst));
+
         const merged: FinanceState = {
           ...prev,
           accounts: Array.from(accountsById.values()),
-          cards: newCards.length > 0 ? [...prev.cards, ...newCards] : prev.cards,
+          cards: Array.from(cardsById.values()),
+          cardPurchases: Array.from(purchasesById.values()),
+          cardInstallments: Array.from(installmentsById.values()),
           transactions: newTxs.length > 0 ? [...newTxs, ...prev.transactions] : prev.transactions,
           bankConnections: prev.bankConnections.map((c) =>
             c.id === connectionId
@@ -1907,18 +2290,56 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         const supabase = createClient();
         const changedAccounts = Array.from(accountsToPersist.values());
         if (changedAccounts.length > 0) {
-          await supabase.from("accounts").upsert(changedAccounts);
+          const { error } = await supabase.from("accounts").upsert(changedAccounts);
+          if (error) console.error("Erro ao salvar contas sincronizadas:", error.message);
         }
-        if (newCards.length > 0) {
-          await supabase.from("cards").insert(newCards);
+
+        const changedCards = Array.from(cardsToPersist.values());
+        for (const card of newCards) {
+          if (!cardsToPersist.has(card.id)) changedCards.push(card);
         }
+        if (changedCards.length > 0) {
+          const { error } = await supabase.from("cards").upsert(changedCards);
+          if (error) console.error("Erro ao salvar cartões sincronizados:", error.message);
+        }
+
+        const changedPurchases = Array.from(purchasesToPersist.values());
+        if (changedPurchases.length > 0) {
+          const { error } = await supabase.from("card_purchases").upsert(changedPurchases);
+          if (error) console.error("Erro ao salvar faturas sincronizadas:", error.message);
+        }
+
+        const changedInstallments = Array.from(installmentsToPersist.values());
+        if (changedInstallments.length > 0) {
+          const { error } = await supabase.from("card_installments").upsert(changedInstallments);
+          if (error) console.error("Erro ao salvar parcelas sincronizadas:", error.message);
+        }
+
+        if (purchaseIdsToDelete.size > 0) {
+          await supabase
+            .from("card_installments")
+            .delete()
+            .in("purchase_id", Array.from(purchaseIdsToDelete));
+          await supabase
+            .from("card_purchases")
+            .delete()
+            .in("id", Array.from(purchaseIdsToDelete));
+        } else if (installmentIdsToDelete.size > 0) {
+          await supabase
+            .from("card_installments")
+            .delete()
+            .in("id", Array.from(installmentIdsToDelete));
+        }
+
         if (newTxs.length > 0) {
-          await supabase.from("transactions").insert(newTxs);
+          const { error } = await supabase.from("transactions").insert(newTxs);
+          if (error) console.error("Erro ao salvar transações sincronizadas:", error.message);
         }
-        await supabase
+        const { error: connError } = await supabase
           .from("bank_connections")
           .update({ last_synced_at: nowIso, status: "connected", error_message: null })
           .eq("id", connectionId);
+        if (connError) console.error("Erro ao atualizar conexão sincronizada:", connError.message);
       }
 
       if (newCards.length > 0 && !options?.silent) {
@@ -2206,6 +2627,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     () => ({
       state,
       loading,
+      bankFilter,
+      setBankFilter,
       toasts,
       dismissToast,
       pushToast,
@@ -2255,6 +2678,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [
       state,
       loading,
+      bankFilter,
+      setBankFilter,
       toasts,
       dismissToast,
       pushToast,

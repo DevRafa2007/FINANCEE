@@ -17,6 +17,8 @@ import {
 import { PixelMascot } from "@/components/pixel/PixelMascot";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import { QuickAddModal } from "@/components/shell/QuickAddModal";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import { detectInternalTransferPairs } from "@/lib/domain/ofx-csv";
 import {
   formatBRL,
@@ -118,7 +120,8 @@ function formatCentsForInput(cents: number): string {
 
 export default function ExtratoPage() {
   const {
-    state,
+    state: fullState,
+    bankFilter,
     labelTransaction,
     splitTransaction,
     deleteTransaction,
@@ -126,6 +129,10 @@ export default function ExtratoPage() {
     deleteLabelRule,
     pushToast,
   } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
   const { tokens, playSfx } = useTheme();
 
   const hide = state.profile.privacy_mode;
@@ -243,6 +250,7 @@ export default function ExtratoPage() {
 
       if (
         selectedAccountId !== "all" &&
+        state.accounts.some((a) => a.id === selectedAccountId) &&
         tx.account_id !== selectedAccountId
       ) {
         return false;
@@ -270,6 +278,7 @@ export default function ExtratoPage() {
     search,
     selectedAccountId,
     selectedCategoryId,
+    state.accounts,
     state.transactions,
   ]);
 
@@ -636,6 +645,7 @@ export default function ExtratoPage() {
 
   return (
     <div className="space-y-4">
+      <BankFilterBar />
       {/* Header */}
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">

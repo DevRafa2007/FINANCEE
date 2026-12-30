@@ -27,6 +27,8 @@ import { PixelBar } from "@/components/pixel/PixelBar";
 import { PixelButton } from "@/components/pixel/PixelButton";
 import { PixelCard } from "@/components/pixel/PixelCard";
 import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import type { Goal, GoalKind, Priority } from "@/types/finance";
@@ -297,13 +299,18 @@ function WhatIfDrawer({ goal, todayISO, currentMonthKey, hide }: WhatIfDrawerPro
 
 export default function MetasPage() {
   const {
-    state,
+    state: fullState,
+    bankFilter,
     addGoal,
     deleteGoal,
     contributeToGoal,
     claimGoalMilestone,
     buyStreakShield,
   } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
 
   const hide = state.profile.privacy_mode;
   const todayISO = getCurrentDateISO();
@@ -463,6 +470,7 @@ export default function MetasPage() {
 
   return (
     <div className="space-y-4 pb-6">
+      <BankFilterBar />
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">

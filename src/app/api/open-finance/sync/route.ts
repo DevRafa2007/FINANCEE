@@ -25,6 +25,24 @@ interface NormalizedCard {
   creditLimitCents: number;
   closingDay: number;
   dueDay: number;
+  balanceCents: number;
+}
+
+interface PluggyCreditCard {
+  id: string;
+  accountId?: string | null;
+  account_id?: string | null;
+  name?: string;
+  number?: string | null;
+  balance?: number | null;
+  creditLimit?: number | null;
+  creditData?: {
+    creditLimit?: number | null;
+    balanceCloseDate?: string | null;
+    balanceDueDate?: string | null;
+  } | null;
+  balanceCloseDate?: string | null;
+  balanceDueDate?: string | null;
 }
 
 interface NormalizedTransaction {
@@ -215,27 +233,81 @@ export async function POST(request: Request) {
     }
 
     const accData = (await accRes.json()) as { results?: PluggyAccount[] };
+    const rawAccounts = accData.results ?? [];
+
+    // Credit card metadata endpoint (best effort): fills brand/number/limit for
+    // cards when the account payload has no number, and exposes extra/digital
+    // cards that are not listed as regular accounts.
+    let creditCards: PluggyCreditCard[] = [];
+    try {
+      const ccRes = await fetch(
+        `https://api.pluggy.ai/credit-cards?itemId=${encodeURIComponent(externalItemId)}`,
+        { headers: { "X-API-KEY": apiKey } }
+      );
+      if (ccRes.ok) {
+        const ccJson = (await ccRes.json()) as
+          | { results?: PluggyCreditCard[] }
+          | PluggyCreditCard[];
+        if (Array.isArray(ccJson)) {
+          creditCards = ccJson;
+        } else if (Array.isArray(ccJson.results)) {
+          creditCards = ccJson.results;
+        }
+      } else {
+        await ccRes.text().catch(() => undefined);
+      }
+    } catch {
+      creditCards = [];
+    }
+    const ccByAccountId = new Map<string, PluggyCreditCard>();
+    for (const cc of creditCards) {
+      const accId = cc.accountId || cc.account_id;
+      if (accId) ccByAccountId.set(accId, cc);
+    }
+
     const normalizedAccounts: NormalizedAccount[] = [];
     const normalizedCards: NormalizedCard[] = [];
     const allTxs: NormalizedTransaction[] = [];
+    const seenCardKeys = new Set<string>();
+    const accountIds = new Set<string>();
 
-    for (const acc of accData.results ?? []) {
+    for (const acc of rawAccounts) {
+      accountIds.add(acc.id);
       const balanceCents = Math.round((acc.balance ?? 0) * 100);
 
       if (acc.type === "CREDIT") {
-        const lastFourRaw = (acc.number ?? "").replace(/\D/g, "").slice(-4);
-        normalizedCards.push({
+        const cc = ccByAccountId.get(acc.id);
+        const numberRaw = String(acc.number ?? cc?.number ?? "").replace(/\D/g, "");
+        const lastFourRaw = numberRaw.slice(-4);
+        const limitRaw =
+          acc.creditData?.creditLimit ??
+          cc?.creditLimit ??
+          cc?.creditData?.creditLimit ??
+          0;
+        const card: NormalizedCard = {
           externalAccountId: acc.id,
-          name: acc.name || `Cartão ${institutionName}`,
+          name: acc.name || cc?.name || `Cartão ${institutionName}`,
           bankName: institutionName,
           lastFour: lastFourRaw.length === 4 ? lastFourRaw : "0000",
-          creditLimitCents: Math.max(
-            0,
-            Math.round((acc.creditData?.creditLimit ?? 0) * 100)
+          creditLimitCents: Math.max(0, Math.round(limitRaw * 100)),
+          closingDay: extractDayFromIso(
+            acc.creditData?.balanceCloseDate ??
+              cc?.creditData?.balanceCloseDate ??
+              cc?.balanceCloseDate,
+            25
           ),
-          closingDay: extractDayFromIso(acc.creditData?.balanceCloseDate, 25),
-          dueDay: extractDayFromIso(acc.creditData?.balanceDueDate, 5),
-        });
+          dueDay: extractDayFromIso(
+            acc.creditData?.balanceDueDate ?? cc?.creditData?.balanceDueDate ?? cc?.balanceDueDate,
+            5
+          ),
+          balanceCents: Math.max(
+            0,
+            Math.abs(balanceCents) || Math.abs(Math.round((cc?.balance ?? 0) * 100))
+          ),
+        };
+        const key = `${card.lastFour}::${card.name.toLowerCase()}`;
+        seenCardKeys.add(key);
+        normalizedCards.push(card);
       } else {
         const sub = (acc.subtype ?? "").toUpperCase();
         const mappedType: NormalizedAccount["type"] =
@@ -248,13 +320,18 @@ export async function POST(request: Request) {
         });
       }
 
-      const txRes = await fetch(
-        `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(acc.id)}&pageSize=100`,
-        { headers: { "X-API-KEY": apiKey } }
-      );
-      if (txRes.ok) {
+      for (let page = 1; page <= 12; page++) {
+        const txRes = await fetch(
+          `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(acc.id)}&pageSize=100&page=${page}`,
+          { headers: { "X-API-KEY": apiKey } }
+        );
+        if (!txRes.ok) {
+          await txRes.text().catch(() => undefined);
+          break;
+        }
         const txData = (await txRes.json()) as { results?: PluggyTransaction[] };
-        for (const t of txData.results ?? []) {
+        const results = txData.results ?? [];
+        for (const t of results) {
           const baseDesc = (t.description || t.descriptionRaw || "Movimentação bancária").trim();
           const instNum = t.creditCardMetadata?.installmentNumber;
           const instTotal = t.creditCardMetadata?.totalInstallments;
@@ -281,7 +358,36 @@ export async function POST(request: Request) {
             occurredOn: (t.date || getCurrentDateISO()).slice(0, 10),
           });
         }
+        if (results.length < 100) break;
       }
+    }
+
+    // Extra / digital cards returned only by the credit-cards endpoint.
+    for (const cc of creditCards) {
+      const accId = cc.accountId || cc.account_id || "";
+      if (accId && accountIds.has(accId)) continue;
+      const numberRaw = String(cc.number ?? "").replace(/\D/g, "");
+      const lastFourRaw = numberRaw.slice(-4);
+      const card: NormalizedCard = {
+        externalAccountId: accId || cc.id,
+        name: cc.name || `Cartão ${institutionName}`,
+        bankName: institutionName,
+        lastFour: lastFourRaw.length === 4 ? lastFourRaw : "0000",
+        creditLimitCents: Math.max(
+          0,
+          Math.round((cc.creditLimit ?? cc.creditData?.creditLimit ?? 0) * 100)
+        ),
+        closingDay: extractDayFromIso(
+          cc.creditData?.balanceCloseDate ?? cc.balanceCloseDate,
+          25
+        ),
+        dueDay: extractDayFromIso(cc.creditData?.balanceDueDate ?? cc.balanceDueDate, 5),
+        balanceCents: Math.max(0, Math.abs(Math.round((cc.balance ?? 0) * 100))),
+      };
+      const key = `${card.lastFour}::${card.name.toLowerCase()}`;
+      if (seenCardKeys.has(key)) continue;
+      seenCardKeys.add(key);
+      normalizedCards.push(card);
     }
 
     return NextResponse.json({

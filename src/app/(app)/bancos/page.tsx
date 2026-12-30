@@ -705,6 +705,20 @@ export default function BancosPage() {
                     </div>
                   </div>
 
+                  {conn.error_message ? (
+                    <p
+                      className="text-[11px] font-bold p-2"
+                      style={{
+                        backgroundColor: "var(--fin-surface)",
+                        border: "2px solid var(--fin-danger, #DC2626)",
+                        borderRadius: "var(--fin-border-radius)",
+                        color: "var(--fin-danger, #DC2626)",
+                      }}
+                    >
+                      {conn.error_message}
+                    </p>
+                  ) : null}
+
                   <div className="flex flex-wrap gap-2">
                     <PixelButton
                       size="sm"

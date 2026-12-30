@@ -29,6 +29,8 @@ import { PixelButton } from "@/components/pixel/PixelButton";
 import { PixelCard } from "@/components/pixel/PixelCard";
 import { PixelBarChart, type PixelChartPoint } from "@/components/pixel/PixelCharts";
 import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import type { Category } from "@/types/finance";
@@ -100,7 +102,8 @@ function getHpColor(hpStatus: "healthy" | "warning" | "critical"): string {
 
 export default function PlanoPage() {
   const {
-    state,
+    state: fullState,
+    bankFilter,
     addIncome,
     deleteIncome,
     addRecurringBill,
@@ -113,6 +116,10 @@ export default function PlanoPage() {
     closeCurrentMonth,
     pushToast,
   } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
 
   const hide = state.profile.privacy_mode;
   const todayISO = getCurrentDateISO();
@@ -708,6 +715,7 @@ export default function PlanoPage() {
 
   return (
     <div className="space-y-4 pb-6">
+      <BankFilterBar />
       {/* Header + Month Switcher */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">

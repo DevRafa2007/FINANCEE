@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
+import { decryptSecret } from "@/lib/crypto/credentials";
 
 const RequestSchema = z.object({
   itemId: z.string().min(1).max(128).optional(),
@@ -13,8 +14,39 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Parâmetros inválidos." }, { status: 400 });
     }
 
-    const clientId = process.env.PLUGGY_CLIENT_ID || "";
-    const clientSecret = process.env.PLUGGY_CLIENT_SECRET || "";
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    let clientId = "";
+    let clientSecret = "";
+
+    // Priority 1: personal encrypted Pluggy credentials saved by the user
+    if (user) {
+      const { data: userCreds } = await supabase
+        .from("user_open_finance_credentials")
+        .select("client_id_encrypted, client_secret_encrypted")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (userCreds?.client_id_encrypted && userCreds?.client_secret_encrypted) {
+        try {
+          clientId = decryptSecret(userCreds.client_id_encrypted);
+          clientSecret = decryptSecret(userCreds.client_secret_encrypted);
+        } catch {
+          return NextResponse.json(
+            { error: "Erro ao ler suas credenciais salvas. Salve-as novamente na aba Bancos." },
+            { status: 500 }
+          );
+        }
+      }
+    }
+
+    // Priority 2: global server credentials
+    if (!clientId || !clientSecret) {
+      clientId = process.env.PLUGGY_CLIENT_ID || "";
+      clientSecret = process.env.PLUGGY_CLIENT_SECRET || "";
+    }
 
     if (!clientId || !clientSecret) {
       return NextResponse.json({
@@ -24,11 +56,6 @@ export async function POST(request: Request) {
           "Modo Sandbox gratuito ativo. Para conectar bancos reais grátis, configure PLUGGY_CLIENT_ID e PLUGGY_CLIENT_SECRET do MeuPluggy.",
       });
     }
-
-    const supabase = await createClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
 
     if (!user) {
       return NextResponse.json({ error: "Autenticação necessária." }, { status: 401 });

@@ -11,6 +11,8 @@ import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
 import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import { PixelBarChart, type PixelChartPoint } from "@/components/pixel/PixelCharts";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import {
   buildFutureInvoicesTimeline,
   determineFirstBillingMonth,
@@ -356,7 +358,8 @@ function PixelCreditCardTile({
 
 export default function CartoesPage() {
   const {
-    state,
+    state: fullState,
+    bankFilter,
     addCard,
     deleteCard,
     addCardPurchase,
@@ -365,6 +368,10 @@ export default function CartoesPage() {
     markInstallmentPaid,
     pushToast,
   } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
   const { playSfx } = useTheme();
 
   const privacyMode = state.profile.privacy_mode;
@@ -801,6 +808,7 @@ export default function CartoesPage() {
 
   return (
     <div className="space-y-4">
+      <BankFilterBar />
       {/* Page Header */}
       <section className="space-y-3">
         <div className="flex items-start justify-between gap-2">

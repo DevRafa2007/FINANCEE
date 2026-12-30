@@ -17,9 +17,15 @@ import { PixelBar } from "@/components/pixel/PixelBar";
 import { PixelIcon } from "@/components/pixel/PixelIcon";
 import { PixelMascot } from "@/components/pixel/PixelMascot";
 import { PixelBarChart, type PixelChartPoint } from "@/components/pixel/PixelCharts";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 
 export default function RelatoriosPage() {
-  const { state, pushToast } = useFinance();
+  const { state: fullState, bankFilter, pushToast } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
   const { tokens, playSfx } = useTheme();
 
   const currentMonthKey = useMemo(() => getCurrentMonthKey(), []);
@@ -191,6 +197,7 @@ export default function RelatoriosPage() {
 
   return (
     <div className="space-y-4">
+      <BankFilterBar />
       {/* Header + Month Selector */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div>

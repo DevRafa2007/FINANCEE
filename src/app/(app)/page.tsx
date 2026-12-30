@@ -16,6 +16,8 @@ import {
   type PixelChartPoint,
 } from "@/components/pixel/PixelCharts";
 import { QuickAddModal } from "@/components/shell/QuickAddModal";
+import { BankFilterBar } from "@/components/shell/BankFilterBar";
+import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import {
   addMonths,
   formatBRL,
@@ -106,12 +108,17 @@ function getHpColor(status: "healthy" | "warning" | "critical"): string {
 
 export default function HomePage() {
   const {
-    state,
+    state: fullState,
     loading,
+    bankFilter,
     updateLayout,
     toggleBillPayment,
     loadSampleData,
   } = useFinance();
+  const state = useMemo(
+    () => filterFinanceStateByBank(fullState, bankFilter),
+    [fullState, bankFilter]
+  );
   const { tokens, playSfx } = useTheme();
 
   const [quickAddOpen, setQuickAddOpen] = useState(false);
@@ -584,7 +591,7 @@ export default function HomePage() {
 
   // Fresh Supabase onboarding state (0 accounts AND 0 transactions)
   const isFreshAccount =
-    state.accounts.length === 0 && state.transactions.length === 0;
+    fullState.accounts.length === 0 && fullState.transactions.length === 0;
 
   if (isFreshAccount) {
     return (
@@ -1536,6 +1543,7 @@ export default function HomePage() {
       </div>
 
       {/* User-ordered Widgets */}
+      <BankFilterBar />
       <div className="space-y-4">{activeWidgets.map(renderWidget)}</div>
 
       {/* Quick Add Modal */}
