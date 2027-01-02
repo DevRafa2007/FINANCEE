@@ -20,6 +20,7 @@ import { QuickAddModal } from "@/components/shell/QuickAddModal";
 import { BankFilterBar } from "@/components/shell/BankFilterBar";
 import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import { detectInternalTransferPairs } from "@/lib/domain/ofx-csv";
+import { getContrastRatio } from "@/lib/domain/theme";
 import {
   formatBRL,
   getCurrentDateISO,
@@ -116,6 +117,16 @@ function formatCentsForInput(cents: number): string {
   const reais = Math.trunc(abs / 100);
   const frac = String(abs % 100).padStart(2, "0");
   return `${reais},${frac}`;
+}
+
+function getReadableBadgeTextColor(bgHex: string): string {
+  const cleaned = bgHex.trim();
+  if (!/^#[0-9A-Fa-f]{6}$/.test(cleaned)) {
+    return "#FFFFFF";
+  }
+  const whiteRatio = getContrastRatio("#FFFFFF", cleaned);
+  const darkRatio = getContrastRatio("#111827", cleaned);
+  return whiteRatio >= darkRatio ? "#FFFFFF" : "#111827";
 }
 
 export default function ExtratoPage() {
@@ -682,15 +693,6 @@ export default function ExtratoPage() {
             <h1 className="font-pixel-heading text-xl font-bold truncate">
               Extrato
             </h1>
-            {unlabeledTransactions.length > 0 ? (
-              <PixelBadge variant="warning" icon="alert">
-                {unlabeledTransactions.length} sem legenda
-              </PixelBadge>
-            ) : (
-              <PixelBadge variant="income" icon="check">
-                Tudo legendado
-              </PixelBadge>
-            )}
           </div>
 
           <span
@@ -703,16 +705,24 @@ export default function ExtratoPage() {
         </div>
 
         {/* Action Buttons */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <PixelButton
             variant="primary"
             size="sm"
-            icon="sparkle"
+            icon="plus"
+            fullWidth
+            onClick={() => setQuickAddOpen(true)}
+          >
+            + Novo
+          </PixelButton>
+          <PixelButton
+            variant="secondary"
+            size="sm"
+            icon="edit"
             fullWidth
             onClick={openLabelMode}
-            className="col-span-2"
           >
-            Modo Legendar ({unlabeledTransactions.length})
+            Legendar
           </PixelButton>
           <PixelButton
             variant="secondary"
@@ -723,15 +733,6 @@ export default function ExtratoPage() {
           >
             Regras ({state.labelRules.length})
           </PixelButton>
-          <PixelButton
-            variant="accent"
-            size="sm"
-            icon="plus"
-            fullWidth
-            onClick={() => setQuickAddOpen(true)}
-          >
-            + Novo
-          </PixelButton>
           {uncategorizedCount > 0 && (
             <PixelButton
               variant="secondary"
@@ -740,7 +741,7 @@ export default function ExtratoPage() {
               fullWidth
               loading={autoCategorizing}
               onClick={() => void handleAutoCategorize()}
-              className="col-span-2 sm:col-span-4"
+              className="col-span-3"
             >
               Auto-Categorizar ({uncategorizedCount})
             </PixelButton>
@@ -953,13 +954,38 @@ export default function ExtratoPage() {
                         ? "var(--fin-expense-color)"
                         : "var(--fin-mp-color)";
 
+                  const normalizedLabel = tx.user_label?.trim() ?? "";
+                  const hasCustomLabel = Boolean(normalizedLabel);
+                  const showBankSubline =
+                    hasCustomLabel &&
+                    normalizedLabel.toLowerCase() !==
+                      tx.bank_description.trim().toLowerCase();
+
+                  const bankBadgeName = account
+                    ? account.institution_name?.trim() || account.name
+                    : null;
+                  const bankAccentColor = account?.color?.trim() || null;
+                  const bankBadgeBg =
+                    bankAccentColor ?? "var(--fin-surface-alt)";
+                  const bankBadgeFg = bankAccentColor
+                    ? getReadableBadgeTextColor(bankAccentColor)
+                    : "var(--fin-text)";
+
                   return (
                     <PixelCard
                       key={tx.id}
                       interactive
                       padding="sm"
                       onClick={() => openEditModal(tx)}
-                      className="w-full"
+                      className="w-full group"
+                      style={
+                        bankAccentColor
+                          ? {
+                              borderLeftWidth: "4px",
+                              borderLeftColor: bankAccentColor,
+                            }
+                          : undefined
+                      }
                     >
                       <div className="flex items-start gap-2.5">
                         {/* Category Pixel Icon in Colored Square */}
@@ -979,34 +1005,36 @@ export default function ExtratoPage() {
                           />
                         </div>
 
-                        {/* Labels & Bank Description */}
+                        {/* Labels & Bank Identification */}
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0 flex-1">
-                              {tx.is_labeled && tx.user_label ? (
-                                <p className="text-sm font-bold leading-snug truncate">
-                                  {tx.user_label}
-                                </p>
+                              {hasCustomLabel ? (
+                                <>
+                                  <p
+                                    className="text-sm font-bold leading-snug truncate"
+                                    title={normalizedLabel}
+                                  >
+                                    {normalizedLabel}
+                                  </p>
+                                  {showBankSubline && (
+                                    <p
+                                      className="text-[11px] font-medium truncate mt-0.5"
+                                      style={{ color: "var(--fin-text-muted)" }}
+                                      title={tx.bank_description}
+                                    >
+                                      {tx.bank_description}
+                                    </p>
+                                  )}
+                                </>
                               ) : (
-                                <PixelBadge
-                                  variant="warning"
-                                  icon="sparkle"
-                                  className="max-w-full"
+                                <p
+                                  className="text-sm font-bold leading-snug truncate"
+                                  title={tx.bank_description}
                                 >
-                                  <span className="truncate">
-                                    Sem legenda — toque para identificar
-                                  </span>
-                                </PixelBadge>
+                                  {tx.bank_description}
+                                </p>
                               )}
-
-                              {/* Smaller raw bank_description below */}
-                              <p
-                                className="text-[11px] font-medium truncate mt-0.5"
-                                style={{ color: "var(--fin-text-muted)" }}
-                                title={tx.bank_description}
-                              >
-                                {tx.bank_description}
-                              </p>
                             </div>
 
                             {/* Amount */}
@@ -1031,25 +1059,39 @@ export default function ExtratoPage() {
                             </div>
                           </div>
 
-                          {/* Metadata Badges */}
+                          {/* Bank Identification & Subtle Metadata */}
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <PixelBadge variant="muted">
-                              {SOURCE_LABELS[tx.source]}
-                            </PixelBadge>
+                            {account && bankBadgeName && bankBadgeBg && (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold leading-tight max-w-[170px]"
+                                style={{
+                                  backgroundColor: bankBadgeBg,
+                                  color: bankBadgeFg,
+                                  border: "1.5px solid var(--fin-border)",
+                                  borderRadius: "var(--fin-border-radius)",
+                                }}
+                                title={
+                                  account.name &&
+                                  account.name !== bankBadgeName
+                                    ? `${bankBadgeName} • ${account.name}`
+                                    : bankBadgeName
+                                }
+                              >
+                                <PixelIcon
+                                  name="bank"
+                                  size={10}
+                                  color={bankBadgeFg}
+                                />
+                                <span className="truncate">
+                                  {bankBadgeName}
+                                </span>
+                              </span>
+                            )}
 
                             {isInternalTransfer && (
                               <PixelBadge variant="accent" icon="transfer">
                                 Transf. interna
                               </PixelBadge>
-                            )}
-
-                            {account && (
-                              <span
-                                className="text-[10px] font-semibold truncate max-w-[120px]"
-                                style={{ color: "var(--fin-text-muted)" }}
-                              >
-                                • {account.name}
-                              </span>
                             )}
 
                             {(tx.receipt_path ||
@@ -1059,6 +1101,20 @@ export default function ExtratoPage() {
                                 size={12}
                                 color="var(--fin-accent)"
                               />
+                            )}
+
+                            {!hasCustomLabel && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-medium opacity-65 group-hover:opacity-100 transition-opacity"
+                                style={{ color: "var(--fin-text-muted)" }}
+                              >
+                                <PixelIcon
+                                  name="edit"
+                                  size={11}
+                                  color="var(--fin-text-muted)"
+                                />
+                                <span>legendar</span>
+                              </span>
                             )}
                           </div>
                         </div>
@@ -1203,11 +1259,10 @@ export default function ExtratoPage() {
             {detailTab === "edit" ? (
               <form onSubmit={handleSaveEdit} className="space-y-3">
                 <PixelInput
-                  label="Sua legenda"
+                  label="Sua legenda (opcional)"
                   placeholder="Ex.: Café da tarde na padaria"
                   value={editLabel}
                   onChange={(e) => setEditLabel(e.target.value)}
-                  required
                 />
 
                 <PixelSelect

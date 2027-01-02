@@ -16,7 +16,7 @@ import { PixelBadge } from "@/components/pixel/PixelBadge";
 import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
-import type { AccountType, BankConnection } from "@/types/finance";
+import type { Account, AccountType, BankConnection } from "@/types/finance";
 
 const BRAZILIAN_BANKS: ReadonlyArray<{ name: string; color: string }> = [
   { name: "Nubank", color: "#8B5CF6" },
@@ -58,6 +58,17 @@ const ACCOUNT_COLORS = [
   "#EAB308",
   "#DC2626",
   "#111827",
+  "#6366F1",
+  "#14B8A6",
+];
+
+const ACCOUNT_SPRITE_OPTIONS: ReadonlyArray<{ value: PixelIconName; label: string }> = [
+  { value: "bank", label: "Banco" },
+  { value: "chest", label: "Baú" },
+  { value: "wallet", label: "Carteira" },
+  { value: "coin", label: "Moeda" },
+  { value: "gem", label: "Gema" },
+  { value: "shield", label: "Escudo" },
 ];
 
 function formatSyncTime(iso: string | null): string {
@@ -114,7 +125,9 @@ export default function BancosPage() {
     syncBankConnection,
     syncAllBankConnections,
     disconnectBank,
+    updateBankColor,
     addAccount,
+    updateAccountVisual,
     deleteAccount,
     importBankTransactions,
     pushToast,
@@ -259,6 +272,19 @@ export default function BancosPage() {
   const [accBalanceStr, setAccBalanceStr] = useState("");
   const [accColor, setAccColor] = useState("#8B5CF6");
 
+  // Customize connected bank modal
+  const [editingBank, setEditingBank] = useState<BankConnection | null>(null);
+  const [editBankName, setEditBankName] = useState("");
+  const [editBankColor, setEditBankColor] = useState("#6366F1");
+  const [savingBankEdit, setSavingBankEdit] = useState(false);
+
+  // Customize account visual modal
+  const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [editAccName, setEditAccName] = useState("");
+  const [editAccColor, setEditAccColor] = useState("#8B5CF6");
+  const [editAccSprite, setEditAccSprite] = useState<PixelIconName>("bank");
+  const [savingAccountEdit, setSavingAccountEdit] = useState(false);
+
   // OFX/CSV Importer state
   const [importAccountId, setImportAccountId] = useState<string>(
     state.accounts[0]?.id ?? ""
@@ -400,6 +426,66 @@ export default function BancosPage() {
     setAccName("");
     setAccInstitution("");
     setAccBalanceStr("");
+  };
+
+  const getBankActiveColor = (conn: BankConnection): string => {
+    const linked =
+      state.accounts.find((acc) => acc.bank_connection_id === conn.id) ??
+      state.accounts.find(
+        (acc) =>
+          acc.institution_name.trim().toLowerCase() ===
+          conn.institution_name.trim().toLowerCase()
+      );
+    return linked?.color || "#6366F1";
+  };
+
+  const openEditBankModal = (conn: BankConnection) => {
+    playSfx("click");
+    setEditingBank(conn);
+    setEditBankName(conn.institution_name);
+    setEditBankColor(getBankActiveColor(conn));
+  };
+
+  const handleSaveBankEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBank) return;
+    const cleanName = editBankName.trim() || editingBank.institution_name;
+    setSavingBankEdit(true);
+    try {
+      await updateBankColor(editingBank.id, editBankColor, cleanName);
+      setEditingBank(null);
+    } finally {
+      setSavingBankEdit(false);
+    }
+  };
+
+  const openEditAccountModal = (acc: Account) => {
+    playSfx("click");
+    setEditingAccount(acc);
+    setEditAccName(acc.name);
+    setEditAccColor(acc.color || "#6366F1");
+    const validSprite = ACCOUNT_SPRITE_OPTIONS.some((opt) => opt.value === acc.sprite)
+      ? (acc.sprite as PixelIconName)
+      : ACCOUNT_TYPE_ICONS[acc.type];
+    setEditAccSprite(validSprite);
+  };
+
+  const handleSaveAccountEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAccount) return;
+    const cleanName = editAccName.trim();
+    if (!cleanName) return;
+    setSavingAccountEdit(true);
+    try {
+      await updateAccountVisual(editingAccount.id, {
+        name: cleanName,
+        color: editAccColor,
+        sprite: editAccSprite,
+      });
+      setEditingAccount(null);
+    } finally {
+      setSavingAccountEdit(false);
+    }
   };
 
   const handleFileChange = async (file: File | null) => {
@@ -683,30 +769,49 @@ export default function BancosPage() {
               const statusInfo = getConnectionStatusBadge(conn.status);
               const isSyncing = Boolean(syncingIds[conn.id]);
               const diag = lastSyncDiagnostics[conn.id];
+              const bankColor = getBankActiveColor(conn);
               return (
                 <div
                   key={conn.id}
-                  className="p-3 space-y-2.5"
+                  className="p-3 space-y-2.5 relative overflow-hidden"
                   style={{
                     backgroundColor: "var(--fin-surface-alt)",
                     border: "2px solid var(--fin-border)",
+                    borderLeftWidth: "6px",
+                    borderLeftColor: bankColor,
                     borderRadius: "var(--fin-border-radius)",
                   }}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <PixelIcon name="bank" size={16} />
-                        <span className="font-bold text-sm">{conn.institution_name}</span>
-                        <PixelBadge variant={statusInfo.variant}>{statusInfo.label}</PixelBadge>
-                      </div>
-                      <div
-                        className="text-[11px] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5"
-                        style={{ color: "var(--fin-text-muted)" }}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span
+                        className="w-9 h-9 flex items-center justify-center shrink-0 mt-0.5"
+                        style={{
+                          backgroundColor: bankColor,
+                          color: "#FFFFFF",
+                          border: "2px solid var(--fin-border)",
+                          borderRadius: "var(--fin-border-radius)",
+                        }}
                       >
-                        <span>Via {getProviderLabel(conn.provider)}</span>
-                        <span>•</span>
-                        <span>Última sync: {formatSyncTime(conn.last_synced_at)}</span>
+                        <PixelIcon name="bank" size={16} color="#FFFFFF" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-bold text-sm truncate">
+                            {conn.institution_name}
+                          </span>
+                          <PixelBadge variant={statusInfo.variant}>
+                            {statusInfo.label}
+                          </PixelBadge>
+                        </div>
+                        <div
+                          className="text-[11px] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                          style={{ color: "var(--fin-text-muted)" }}
+                        >
+                          <span>Via {getProviderLabel(conn.provider)}</span>
+                          <span>•</span>
+                          <span>Última sync: {formatSyncTime(conn.last_synced_at)}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -787,6 +892,14 @@ export default function BancosPage() {
                       onClick={() => void handleSyncBank(conn.id)}
                     >
                       Sincronizar agora
+                    </PixelButton>
+                    <PixelButton
+                      size="sm"
+                      variant="secondary"
+                      icon="palette"
+                      onClick={() => openEditBankModal(conn)}
+                    >
+                      Personalizar
                     </PixelButton>
                     <PixelButton
                       size="sm"
@@ -1026,7 +1139,7 @@ export default function BancosPage() {
                       borderRadius: "var(--fin-border-radius)",
                     }}
                   >
-                    <PixelIcon name={ACCOUNT_TYPE_ICONS[acc.type]} size={18} />
+                    <PixelIcon name={acc.sprite || ACCOUNT_TYPE_ICONS[acc.type]} size={18} />
                   </span>
                   <div className="min-w-0">
                     <div className="font-bold text-sm truncate">{acc.name}</div>
@@ -1038,9 +1151,9 @@ export default function BancosPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <span
-                    className="font-bold text-sm tabular-nums"
+                    className="font-bold text-xs sm:text-sm tabular-nums"
                     style={{
                       color:
                         acc.balance_cents >= 0
@@ -1050,6 +1163,15 @@ export default function BancosPage() {
                   >
                     {formatBRL(acc.balance_cents, { hide })}
                   </span>
+                  <PixelButton
+                    size="sm"
+                    variant="secondary"
+                    icon="palette"
+                    aria-label={`Editar visual da conta ${acc.name}`}
+                    onClick={() => openEditAccountModal(acc)}
+                  >
+                    <span className="hidden sm:inline">Editar</span>
+                  </PixelButton>
                   <PixelButton
                     size="sm"
                     variant="ghost"
@@ -1240,6 +1362,304 @@ export default function BancosPage() {
             Salvar Conta
           </PixelButton>
         </form>
+      </PixelModal>
+
+      {/* Modal: Personalizar Banco */}
+      <PixelModal
+        open={Boolean(editingBank)}
+        onClose={() => setEditingBank(null)}
+        title="Personalizar Banco"
+        subtitle="A cor escolhida atualiza todas as contas, cartões e selos no Extrato"
+        icon="palette"
+      >
+        {editingBank && (
+          <form onSubmit={(e) => void handleSaveBankEdit(e)} className="space-y-4">
+            {/* Live Preview */}
+            <div
+              className="p-3 flex items-center gap-2.5"
+              style={{
+                backgroundColor: "var(--fin-surface-alt)",
+                border: "2px solid var(--fin-border)",
+                borderLeftWidth: "6px",
+                borderLeftColor: editBankColor,
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <span
+                className="w-9 h-9 flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: editBankColor,
+                  color: "#FFFFFF",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <PixelIcon name="bank" size={16} color="#FFFFFF" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-bold text-sm truncate">
+                  {editBankName.trim() || editingBank.institution_name}
+                </p>
+                <p className="text-[11px] font-mono" style={{ color: "var(--fin-text-muted)" }}>
+                  Cor ativa: {editBankColor.toUpperCase()}
+                </p>
+              </div>
+            </div>
+
+            <PixelInput
+              label="Apelido / Nome do banco"
+              placeholder="Ex.: Nubank Principal"
+              value={editBankName}
+              onChange={(e) => setEditBankName(e.target.value)}
+              required
+            />
+
+            <div className="space-y-2">
+              <span className="block text-xs font-bold uppercase tracking-wide">
+                Cor do banco
+              </span>
+              <div className="grid grid-cols-5 gap-2">
+                {ACCOUNT_COLORS.map((hex) => {
+                  const active = editBankColor.toLowerCase() === hex.toLowerCase();
+                  return (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => {
+                        playSfx("click");
+                        setEditBankColor(hex);
+                      }}
+                      aria-label={`Selecionar cor ${hex}`}
+                      aria-pressed={active}
+                      className="h-9 flex items-center justify-center cursor-pointer pixel-press"
+                      style={{
+                        backgroundColor: hex,
+                        border: active
+                          ? "3px solid var(--fin-text)"
+                          : "2px solid var(--fin-border)",
+                        boxShadow: active ? "0 0 0 2px var(--fin-primary)" : "none",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      {active && <PixelIcon name="check" size={14} color="#FFFFFF" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label
+                className="flex items-center justify-between gap-2 p-2.5 text-xs font-bold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <PixelIcon name="palette" size={14} />
+                  <span>Cor personalizada</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] uppercase">
+                    {editBankColor}
+                  </span>
+                  <input
+                    type="color"
+                    value={editBankColor}
+                    onChange={(e) => setEditBankColor(e.target.value)}
+                    aria-label="Escolher cor personalizada do banco"
+                    className="w-8 h-7 cursor-pointer bg-transparent border-0 p-0"
+                  />
+                </div>
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <PixelButton
+                type="button"
+                variant="ghost"
+                onClick={() => setEditingBank(null)}
+                className="flex-1"
+              >
+                Cancelar
+              </PixelButton>
+              <PixelButton
+                type="submit"
+                variant="primary"
+                icon="check"
+                loading={savingBankEdit}
+                className="flex-[2]"
+              >
+                Salvar cor do banco
+              </PixelButton>
+            </div>
+          </form>
+        )}
+      </PixelModal>
+
+      {/* Modal: Personalizar Conta */}
+      <PixelModal
+        open={Boolean(editingAccount)}
+        onClose={() => setEditingAccount(null)}
+        title="Personalizar Conta"
+        subtitle="Edite o nome, a cor e o ícone pixel desta conta"
+        icon="palette"
+      >
+        {editingAccount && (
+          <form onSubmit={(e) => void handleSaveAccountEdit(e)} className="space-y-4">
+            {/* Live Preview */}
+            <div
+              className="p-3 flex items-center gap-2.5"
+              style={{
+                backgroundColor: "var(--fin-surface-alt)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <span
+                className="w-10 h-10 flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: editAccColor,
+                  color: "#FFFFFF",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <PixelIcon name={editAccSprite} size={18} color="#FFFFFF" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-bold text-sm truncate">
+                  {editAccName.trim() || editingAccount.name}
+                </p>
+                <p className="text-[11px]" style={{ color: "var(--fin-text-muted)" }}>
+                  {editingAccount.institution_name} • {ACCOUNT_TYPE_LABELS[editingAccount.type]}
+                </p>
+              </div>
+            </div>
+
+            <PixelInput
+              label="Nome da conta"
+              placeholder="Ex.: Conta Corrente Principal"
+              value={editAccName}
+              onChange={(e) => setEditAccName(e.target.value)}
+              required
+            />
+
+            <div className="space-y-2">
+              <span className="block text-xs font-bold uppercase tracking-wide">
+                Cor da conta
+              </span>
+              <div className="grid grid-cols-5 gap-2">
+                {ACCOUNT_COLORS.map((hex) => {
+                  const active = editAccColor.toLowerCase() === hex.toLowerCase();
+                  return (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => {
+                        playSfx("click");
+                        setEditAccColor(hex);
+                      }}
+                      aria-label={`Selecionar cor ${hex}`}
+                      aria-pressed={active}
+                      className="h-9 flex items-center justify-center cursor-pointer pixel-press"
+                      style={{
+                        backgroundColor: hex,
+                        border: active
+                          ? "3px solid var(--fin-text)"
+                          : "2px solid var(--fin-border)",
+                        boxShadow: active ? "0 0 0 2px var(--fin-primary)" : "none",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      {active && <PixelIcon name="check" size={14} color="#FFFFFF" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label
+                className="flex items-center justify-between gap-2 p-2.5 text-xs font-bold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <PixelIcon name="palette" size={14} />
+                  <span>Cor personalizada</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] uppercase">
+                    {editAccColor}
+                  </span>
+                  <input
+                    type="color"
+                    value={editAccColor}
+                    onChange={(e) => setEditAccColor(e.target.value)}
+                    aria-label="Escolher cor personalizada da conta"
+                    className="w-8 h-7 cursor-pointer bg-transparent border-0 p-0"
+                  />
+                </div>
+              </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-bold uppercase tracking-wide">
+                Ícone da conta
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                {ACCOUNT_SPRITE_OPTIONS.map((opt) => {
+                  const active = editAccSprite === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        playSfx("click");
+                        setEditAccSprite(opt.value);
+                      }}
+                      className="min-h-[46px] flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer pixel-press"
+                      style={{
+                        backgroundColor: active
+                          ? "var(--fin-primary)"
+                          : "var(--fin-surface-alt)",
+                        color: active ? "var(--fin-primary-text)" : "var(--fin-text)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <PixelIcon name={opt.value} size={16} />
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <PixelButton
+                type="button"
+                variant="ghost"
+                onClick={() => setEditingAccount(null)}
+                className="flex-1"
+              >
+                Cancelar
+              </PixelButton>
+              <PixelButton
+                type="submit"
+                variant="primary"
+                icon="check"
+                loading={savingAccountEdit}
+                className="flex-[2]"
+              >
+                Salvar Conta
+              </PixelButton>
+            </div>
+          </form>
+        )}
       </PixelModal>
 
       {/* Modal: Configurar Pluggy Passport Pessoal (Grátis para cada usuário!) */}

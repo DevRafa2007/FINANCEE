@@ -11,6 +11,13 @@ import {
   calculateMonthlyPlanSummary,
   type BudgetTemplateType,
 } from "@/lib/domain/budget";
+import {
+  calculateCardInvoicesForMonth,
+  calculateSafeDailySpend,
+  detectRecurringExpensesFromHistory,
+  suggestEnvelopesFromHistory,
+  type RecurringSuggestion,
+} from "@/lib/domain/plan-insights";
 import { calculateGoalPlan } from "@/lib/domain/goals";
 import { evaluateStreakTransition, getFlameStage } from "@/lib/domain/gamification";
 import {
@@ -50,7 +57,7 @@ const INVESTMENT_SPRITES: ReadonlyArray<{ value: PixelIconName; label: string }>
 
 const RITUAL_STEPS = [
   { key: "bills", title: "1. Contas Fixas", icon: "receipt" as PixelIconName, desc: "Separe primeiro o valor de aluguel, luz, internet e contas recorrentes." },
-  { key: "cards", title: "2. Parcelas do Cartão", icon: "card" as PixelIconName, desc: "Reserve o total das parcelas que vencem nesta fatura." },
+  { key: "cards", title: "2. Faturas dos Cartões", icon: "card" as PixelIconName, desc: "Reserve o valor completo das faturas dos cartões que vencem neste mês." },
   { key: "investments", title: "3. Investimentos", icon: "gem" as PixelIconName, desc: "Pague a si mesmo primeiro: transfira seus aportes programados." },
   { key: "goals", title: "4. Metas do Mês", icon: "target" as PixelIconName, desc: "Alimente suas missões e ataque chefões de dívida." },
   { key: "envelopes", title: "5. Envelopes do Mês", icon: "potion" as PixelIconName, desc: "Defina seus limites por categoria e curta o mês sem culpa." },
@@ -133,6 +140,10 @@ export default function PlanoPage() {
   const [templateOpen, setTemplateOpen] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<BudgetTemplateType>("50_30_20");
   const [closingOpen, setClosingOpen] = useState(false);
+  const [smartPlanOpen, setSmartPlanOpen] = useState(false);
+  const [smartChallenge10, setSmartChallenge10] = useState(false);
+  const [addedSmartBills, setAddedSmartBills] = useState<Record<string, boolean>>({});
+  const [showCardItems, setShowCardItems] = useState(false);
 
   const [incomeModalOpen, setIncomeModalOpen] = useState(false);
   const [billModalOpen, setBillModalOpen] = useState(false);
@@ -223,20 +234,35 @@ export default function PlanoPage() {
     [state.budgets, selectedMonth]
   );
 
-  // Totals
-  const totalIncomeCents = useMemo(
+  // Full credit card invoices for the selected month
+  const cardInvoicesSummary = useMemo(
+    () => calculateCardInvoicesForMonth(state.cards, state.cardInstallments, selectedMonth),
+    [state.cards, state.cardInstallments, selectedMonth]
+  );
+  const cardInvoicesTotalCents = cardInvoicesSummary.totalInvoicesCents;
+
+  // Totals (Planned + Real Extrato)
+  const plannedIncomeCents = useMemo(
     () => monthIncomes.reduce((acc, inc) => acc + inc.amount_cents, 0),
     [monthIncomes]
   );
 
+  const actualIncomeMonthCents = useMemo(
+    () =>
+      monthTransactions
+        .filter((tx) => tx.type === "income")
+        .reduce((acc, tx) => acc + tx.amount_cents, 0),
+    [monthTransactions]
+  );
+
+  const usingActualIncomeFallback = plannedIncomeCents === 0 && actualIncomeMonthCents > 0;
+  const totalIncomeCents = usingActualIncomeFallback
+    ? actualIncomeMonthCents
+    : plannedIncomeCents;
+
   const fixedBillsCents = useMemo(
     () => activeBills.reduce((acc, b) => acc + b.amount_cents, 0),
     [activeBills]
-  );
-
-  const cardInstallmentsCents = useMemo(
-    () => monthInstallments.reduce((acc, i) => acc + i.amount_cents, 0),
-    [monthInstallments]
   );
 
   const investmentsCents = useMemo(
@@ -264,13 +290,42 @@ export default function PlanoPage() {
     [monthBudgets]
   );
 
-  const actualSpentCents = useMemo(
+  // Debit/Pix expenses from real Extrato (excluding credit-card tagged entries to avoid double counting)
+  const actualDebitExpenseMonthCents = useMemo(
     () =>
       monthTransactions
-        .filter((t) => t.type === "expense")
+        .filter((t) => t.type === "expense" && !(t.tags ?? []).includes("cartao"))
         .reduce((acc, t) => acc + t.amount_cents, 0),
     [monthTransactions]
   );
+
+  // Total real month outflow = debit/pix expenses + full card invoices for the month
+  const actualSpentCents = actualDebitExpenseMonthCents + cardInvoicesTotalCents;
+
+  // Previous month pace comparison
+  const prevMonthKey = useMemo(() => addMonths(selectedMonth, -1), [selectedMonth]);
+
+  const prevMonthSpentCents = useMemo(() => {
+    const prevDebit = state.transactions
+      .filter(
+        (t) =>
+          t.occurred_on.startsWith(prevMonthKey) &&
+          t.type === "expense" &&
+          !(t.tags ?? []).includes("cartao")
+      )
+      .reduce((acc, t) => acc + t.amount_cents, 0);
+    const prevCards = calculateCardInvoicesForMonth(
+      state.cards,
+      state.cardInstallments,
+      prevMonthKey
+    ).totalInvoicesCents;
+    return prevDebit + prevCards;
+  }, [prevMonthKey, state.cardInstallments, state.cards, state.transactions]);
+
+  const paceDeltaPercent = useMemo(() => {
+    if (prevMonthSpentCents <= 0) return null;
+    return Math.round(((actualSpentCents - prevMonthSpentCents) / prevMonthSpentCents) * 100);
+  }, [actualSpentCents, prevMonthSpentCents]);
 
   const actualSavedCents = useMemo(() => {
     const monthContribs = state.goalContributions.filter((gc) =>
@@ -291,7 +346,7 @@ export default function PlanoPage() {
       calculateMonthlyPlanSummary({
         totalIncomeCents,
         fixedBillsCents,
-        cardInstallmentsCents,
+        cardInstallmentsCents: cardInvoicesTotalCents,
         investmentsCents,
         goalsMonthlyCents,
         envelopesTotalCents,
@@ -301,7 +356,7 @@ export default function PlanoPage() {
     [
       totalIncomeCents,
       fixedBillsCents,
-      cardInstallmentsCents,
+      cardInvoicesTotalCents,
       investmentsCents,
       goalsMonthlyCents,
       envelopesTotalCents,
@@ -309,6 +364,78 @@ export default function PlanoPage() {
       actualSavedCents,
     ]
   );
+
+  const safeDaily = useMemo(
+    () => calculateSafeDailySpend(summary.freeCashCents, selectedMonth, todayISO),
+    [selectedMonth, summary.freeCashCents, todayISO]
+  );
+
+  // Composition bar segments
+  const compositionSegments = useMemo(() => {
+    const metasAndInvestCents = investmentsCents + goalsMonthlyCents;
+    const freePositiveCents = Math.max(0, summary.freeCashCents);
+    const barBaseCents = Math.max(
+      totalIncomeCents,
+      fixedBillsCents +
+        cardInvoicesTotalCents +
+        metasAndInvestCents +
+        envelopesTotalCents +
+        freePositiveCents,
+      1
+    );
+    const pctBase = totalIncomeCents > 0 ? totalIncomeCents : barBaseCents;
+
+    return [
+      {
+        key: "fixed",
+        label: "Fixas",
+        cents: fixedBillsCents,
+        color: "#F59E0B",
+        widthPct: (fixedBillsCents / barBaseCents) * 100,
+        incomePct: Math.round((fixedBillsCents / pctBase) * 100),
+      },
+      {
+        key: "cards",
+        label: "Faturas Cartão",
+        cents: cardInvoicesTotalCents,
+        color: "var(--fin-accent, #7C3AED)",
+        widthPct: (cardInvoicesTotalCents / barBaseCents) * 100,
+        incomePct: Math.round((cardInvoicesTotalCents / pctBase) * 100),
+      },
+      {
+        key: "savings",
+        label: "Metas & Invest.",
+        cents: metasAndInvestCents,
+        color: "var(--fin-mp-color, #2563EB)",
+        widthPct: (metasAndInvestCents / barBaseCents) * 100,
+        incomePct: Math.round((metasAndInvestCents / pctBase) * 100),
+      },
+      {
+        key: "envelopes",
+        label: "Envelopes",
+        cents: envelopesTotalCents,
+        color: "var(--fin-primary, #EC4899)",
+        widthPct: (envelopesTotalCents / barBaseCents) * 100,
+        incomePct: Math.round((envelopesTotalCents / pctBase) * 100),
+      },
+      {
+        key: "free",
+        label: "Sobra Livre",
+        cents: freePositiveCents,
+        color: "var(--fin-income-color, #15803D)",
+        widthPct: (freePositiveCents / barBaseCents) * 100,
+        incomePct: Math.round((freePositiveCents / pctBase) * 100),
+      },
+    ];
+  }, [
+    cardInvoicesTotalCents,
+    envelopesTotalCents,
+    fixedBillsCents,
+    goalsMonthlyCents,
+    investmentsCents,
+    summary.freeCashCents,
+    totalIncomeCents,
+  ]);
 
   // Bill matching & payment lookup
   const billPaymentMap = useMemo(() => {
@@ -346,6 +473,72 @@ export default function PlanoPage() {
     }
     return map;
   }, [monthTransactions]);
+
+  // 3-month smart plan suggestions (envelopes, recurring bills, average income)
+  const envelopeSuggestions3m = useMemo(
+    () => suggestEnvelopesFromHistory(state.transactions, expenseCategories, 3, selectedMonth),
+    [expenseCategories, selectedMonth, state.transactions]
+  );
+
+  const suggestionByCategoryId = useMemo(
+    () => new Map(envelopeSuggestions3m.map((s) => [s.categoryId, s])),
+    [envelopeSuggestions3m]
+  );
+
+  const unbudgetedCategories = useMemo(() => {
+    const budgetedIds = new Set(monthBudgets.map((b) => b.category_id));
+    const items: Array<{
+      category: Category;
+      spentCents: number;
+      average3mCents: number;
+      suggestedLimitCents: number;
+    }> = [];
+
+    for (const [catId, spentCents] of spentByCategory.entries()) {
+      if (spentCents <= 0 || budgetedIds.has(catId)) continue;
+      const category = categoryMap.get(catId);
+      if (!category) continue;
+      const sug = suggestionByCategoryId.get(catId);
+      const suggestedLimitCents =
+        sug?.suggestedLimitCents ?? Math.max(5000, Math.ceil(spentCents / 1000) * 1000);
+      items.push({
+        category,
+        spentCents,
+        average3mCents: sug?.averageMonthlyCents ?? spentCents,
+        suggestedLimitCents,
+      });
+    }
+
+    return items.sort((a, b) => b.spentCents - a.spentCents);
+  }, [categoryMap, monthBudgets, spentByCategory, suggestionByCategoryId]);
+
+  const recurringSuggestions = useMemo(
+    () =>
+      detectRecurringExpensesFromHistory(
+        state.transactions,
+        activeBills.map((b) => b.name),
+        selectedMonth
+      ),
+    [activeBills, selectedMonth, state.transactions]
+  );
+
+  const averageIncome3m = useMemo(() => {
+    const cutoffMonth = addMonths(selectedMonth, -2);
+    const byMonth = new Map<string, number>();
+    for (const tx of state.transactions) {
+      if (tx.type !== "income") continue;
+      const m = tx.occurred_on.slice(0, 7);
+      if (m < cutoffMonth || m > selectedMonth) continue;
+      byMonth.set(m, (byMonth.get(m) ?? 0) + Math.abs(Math.round(tx.amount_cents)));
+    }
+    if (byMonth.size === 0) return { averageCents: 0, monthsCount: 0 };
+    let total = 0;
+    for (const v of byMonth.values()) total += v;
+    return {
+      averageCents: Math.round(total / byMonth.size),
+      monthsCount: byMonth.size,
+    };
+  }, [selectedMonth, state.transactions]);
 
   // Month closing check
   const existingClosing = useMemo(
@@ -433,7 +626,7 @@ export default function PlanoPage() {
     return { year, month, daysInMonth, firstWeekday, eventsByDay };
   }, [activeBills, billPaymentMap, monthIncomes, monthInstallments, selectedMonth, state.cards]);
 
-  // 6-Month projection computation
+  // 6-Month projection computation (using full monthly card invoices)
   const projectionMonths = useMemo(() => {
     const recurringIncomeCents = state.incomes
       .filter((i) => i.is_recurring || i.month === null)
@@ -444,13 +637,21 @@ export default function PlanoPage() {
       const specificIncome = state.incomes
         .filter((i) => !i.is_recurring && i.month === monthKey)
         .reduce((acc, i) => acc + i.amount_cents, 0);
-      const projectedIncomeCents = recurringIncomeCents + specificIncome;
+      const baseIncome = recurringIncomeCents + specificIncome;
+      const projectedIncomeCents =
+        baseIncome > 0
+          ? baseIncome
+          : monthKey === selectedMonth
+            ? totalIncomeCents
+            : averageIncome3m.averageCents;
 
-      const installmentsCents = state.cardInstallments
-        .filter((inst) => inst.billing_month === monthKey)
-        .reduce((acc, inst) => acc + inst.amount_cents, 0);
+      const invoicesCents = calculateCardInvoicesForMonth(
+        state.cards,
+        state.cardInstallments,
+        monthKey
+      ).totalInvoicesCents;
 
-      const committedCoreCents = fixedBillsCents + installmentsCents;
+      const committedCoreCents = fixedBillsCents + invoicesCents;
       const committedWithSavingsCents = committedCoreCents + investmentsCents + goalsMonthlyCents;
       const freeAfterCoreCents = projectedIncomeCents - committedCoreCents;
       const freeAfterAllCents = projectedIncomeCents - committedWithSavingsCents;
@@ -471,7 +672,7 @@ export default function PlanoPage() {
         fullLabel: formatMonthLabel(monthKey),
         projectedIncomeCents,
         fixedBillsCents,
-        installmentsCents,
+        invoicesCents,
         committedCoreCents,
         committedWithSavingsCents,
         freeAfterAllCents,
@@ -479,12 +680,15 @@ export default function PlanoPage() {
       };
     });
   }, [
+    averageIncome3m.averageCents,
     fixedBillsCents,
     goalsMonthlyCents,
     investmentsCents,
     selectedMonth,
     state.cardInstallments,
+    state.cards,
     state.incomes,
+    totalIncomeCents,
   ]);
 
   const projectionChartData: PixelChartPoint[] = useMemo(
@@ -501,7 +705,7 @@ export default function PlanoPage() {
               : "var(--fin-primary, #EC4899)",
         meta: hide
           ? "Modo privacidade ativo"
-          : `Fixas ${formatBRL(item.fixedBillsCents)} + Parcelas ${formatBRL(item.installmentsCents)}`,
+          : `Fixas ${formatBRL(item.fixedBillsCents)} + Faturas ${formatBRL(item.invoicesCents)}`,
       })),
     [hide, projectionMonths]
   );
@@ -682,16 +886,99 @@ export default function PlanoPage() {
     }
   };
 
+  const handleFixActualIncome = async () => {
+    if (actualIncomeMonthCents <= 0) return;
+    setSubmitting(true);
+    try {
+      await addIncome({
+        name: "Renda do Extrato",
+        amount_cents: actualIncomeMonthCents,
+        expected_day: 5,
+        is_recurring: true,
+        month: null,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddSmartIncome = async () => {
+    if (averageIncome3m.averageCents <= 0) return;
+    setSubmitting(true);
+    try {
+      await addIncome({
+        name: "Renda Média (Extrato 3m)",
+        amount_cents: averageIncome3m.averageCents,
+        expected_day: 5,
+        is_recurring: true,
+        month: null,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddSmartBill = async (sug: RecurringSuggestion) => {
+    setSubmitting(true);
+    try {
+      await addRecurringBill({
+        name: sug.name,
+        amount_cents: sug.averageAmountCents,
+        due_day: sug.typicalDueDay,
+        category_id: sug.categoryId,
+        match_keyword: sug.matchKeyword.toUpperCase(),
+        is_active: true,
+      });
+      setAddedSmartBills((prev) => ({ ...prev, [sug.key]: true }));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const getAdjustedSmartLimit = (baseLimitCents: number): number => {
+    if (!smartChallenge10) return baseLimitCents;
+    return Math.max(5000, Math.round((baseLimitCents * 0.9) / 1000) * 1000);
+  };
+
+  const handleApplyAllSmartEnvelopes = async () => {
+    if (envelopeSuggestions3m.length === 0) return;
+    setSubmitting(true);
+    try {
+      for (const sug of envelopeSuggestions3m) {
+        const limitCents = getAdjustedSmartLimit(sug.suggestedLimitCents);
+        await upsertBudgetEnvelope(sug.categoryId, selectedMonth, limitCents);
+      }
+      pushToast({
+        message: smartChallenge10
+          ? `${envelopeSuggestions3m.length} envelopes aplicados com Desafio -10% Economia!`
+          : `${envelopeSuggestions3m.length} envelopes aplicados com base nos seus últimos 3 meses!`,
+        variant: "chest",
+      });
+      setSmartPlanOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleQuickCreateEnvelope = async (categoryId: string, limitCents: number) => {
+    setSubmitting(true);
+    try {
+      await upsertBudgetEnvelope(categoryId, selectedMonth, limitCents);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   // Ritual step calculations
   const ritualBuckets = useMemo(() => {
     const afterBills = totalIncomeCents - fixedBillsCents;
-    const afterCards = afterBills - cardInstallmentsCents;
+    const afterCards = afterBills - cardInvoicesTotalCents;
     const afterInvest = afterCards - investmentsCents;
     const afterGoals = afterInvest - goalsMonthlyCents;
     const afterEnvelopes = afterGoals - envelopesTotalCents;
     return [
       { amount: fixedBillsCents, remainingAfter: afterBills, count: activeBills.length, unit: "contas fixas" },
-      { amount: cardInstallmentsCents, remainingAfter: afterCards, count: monthInstallments.length, unit: "parcelas no mês" },
+      { amount: cardInvoicesTotalCents, remainingAfter: afterCards, count: cardInvoicesSummary.byCard.length, unit: cardInvoicesSummary.byCard.length === 1 ? "fatura no mês" : "faturas no mês" },
       { amount: investmentsCents, remainingAfter: afterInvest, count: activeInvestments.length, unit: "planos ativos" },
       { amount: goalsMonthlyCents, remainingAfter: afterGoals, count: state.goals.filter((g) => !g.is_completed).length, unit: "missões ativas" },
       { amount: envelopesTotalCents, remainingAfter: afterEnvelopes, count: monthBudgets.length, unit: "envelopes" },
@@ -699,13 +986,13 @@ export default function PlanoPage() {
   }, [
     activeBills.length,
     activeInvestments.length,
-    cardInstallmentsCents,
+    cardInvoicesSummary.byCard.length,
+    cardInvoicesTotalCents,
     envelopesTotalCents,
     fixedBillsCents,
     goalsMonthlyCents,
     investmentsCents,
     monthBudgets.length,
-    monthInstallments.length,
     state.goals,
     totalIncomeCents,
   ]);
@@ -777,7 +1064,7 @@ export default function PlanoPage() {
       {/* Resumo do Plano Card */}
       <PixelCard variant="hero" padding="md" className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-wider opacity-80">
               Resumo do Plano
             </p>
@@ -792,9 +1079,33 @@ export default function PlanoPage() {
                 {summary.isDeficit ? "de déficit no plano" : "de sobra livre"}
               </span>
             </div>
+            {plannedIncomeCents > 0 && actualIncomeMonthCents > 0 ? (
+              <p className="text-[11px] font-semibold mt-1 tabular-nums opacity-85">
+                Planejado: {formatBRL(plannedIncomeCents, { hide })} • Recebido no extrato:{" "}
+                {formatBRL(actualIncomeMonthCents, { hide })}
+              </p>
+            ) : null}
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1.5 justify-end">
+            {paceDeltaPercent !== null ? (
+              <PixelBadge
+                variant={
+                  paceDeltaPercent < 0
+                    ? "income"
+                    : paceDeltaPercent > 0
+                      ? "warning"
+                      : "muted"
+                }
+                icon="chart"
+              >
+                {paceDeltaPercent < 0
+                  ? `${Math.abs(paceDeltaPercent)}% menor que no mês passado`
+                  : paceDeltaPercent > 0
+                    ? `${paceDeltaPercent}% acima do mês passado`
+                    : "Mesmo ritmo do mês passado"}
+              </PixelBadge>
+            ) : null}
             {existingClosing ? (
               <PixelBadge variant="income" icon="check">
                 Mês fechado
@@ -804,6 +1115,163 @@ export default function PlanoPage() {
                 Em aberto
               </PixelBadge>
             )}
+          </div>
+        </div>
+
+        {/* Smart Income Fallback Banner */}
+        {usingActualIncomeFallback ? (
+          <div
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3"
+            style={{
+              backgroundColor: "var(--fin-surface, #FFFFFF)",
+              borderWidth: "2px",
+              borderStyle: "solid",
+              borderColor: "var(--fin-border, #111827)",
+              borderRadius: "var(--fin-border-radius, 6px)",
+            }}
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <PixelIcon
+                name="coin"
+                size={18}
+                color="var(--fin-income-color, #15803D)"
+                className="shrink-0 mt-0.5"
+              />
+              <div className="text-xs min-w-0">
+                <p className="font-bold">
+                  Usando Renda Real do Extrato: {formatBRL(actualIncomeMonthCents, { hide })}
+                </p>
+                <p style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                  Nenhuma renda fixa cadastrada ainda — puxamos automaticamente o que entrou no extrato.
+                </p>
+              </div>
+            </div>
+            <PixelButton
+              variant="secondary"
+              size="sm"
+              icon="check"
+              loading={submitting}
+              onClick={() => void handleFixActualIncome()}
+              className="shrink-0"
+            >
+              Fixar renda no Plano
+            </PixelButton>
+          </div>
+        ) : null}
+
+        {/* Orçamento Diário Seguro Callout */}
+        <div
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3"
+          style={{
+            backgroundColor: "var(--fin-surface, #FFFFFF)",
+            borderWidth: "2px",
+            borderStyle: "solid",
+            borderColor: "var(--fin-border, #111827)",
+            borderRadius: "var(--fin-border-radius, 6px)",
+          }}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span
+              className="h-9 w-9 flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: summary.isDeficit
+                  ? "var(--fin-expense-color, #B91C1C)"
+                  : "var(--fin-income-color, #15803D)",
+                color: "#FFFFFF",
+                border: "2px solid var(--fin-border, #111827)",
+              }}
+            >
+              <PixelIcon name="wallet" size={18} color="#FFFFFF" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Orçamento Diário Seguro
+              </p>
+              <p className="text-xs leading-snug" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                {summary.freeCashCents > 0
+                  ? safeDaily.isCurrentMonth
+                    ? `para os próximos ${safeDaily.daysRemaining} ${safeDaily.daysRemaining === 1 ? "dia" : "dias"} do mês sem estourar o plano`
+                    : `média diária nos ${safeDaily.totalDaysInMonth} dias do mês sem estourar o plano`
+                  : "Sem sobra livre — ajuste contas, faturas ou envelopes para liberar saldo diário"}
+              </p>
+            </div>
+          </div>
+          <span
+            className="text-lg sm:text-xl font-bold tabular-nums shrink-0"
+            style={{
+              fontFamily: "var(--fin-font-heading, monospace)",
+              color: summary.isDeficit
+                ? "var(--fin-expense-color, #B91C1C)"
+                : "var(--fin-income-color, #15803D)",
+            }}
+          >
+            {formatBRL(safeDaily.safeDailyCents, { hide })}/dia
+          </span>
+        </div>
+
+        {/* Barra de Composição da Renda */}
+        <div
+          className="p-3 space-y-2"
+          style={{
+            backgroundColor: "var(--fin-surface, #FFFFFF)",
+            borderWidth: "2px",
+            borderStyle: "solid",
+            borderColor: "var(--fin-border, #111827)",
+            borderRadius: "var(--fin-border-radius, 6px)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+            <span className="uppercase tracking-wider" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+              Composição da Renda
+            </span>
+            <span className="tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+              Comprometido:{" "}
+              {totalIncomeCents > 0
+                ? `${Math.round((summary.totalCommittedCents / totalIncomeCents) * 100)}%`
+                : "0%"}
+            </span>
+          </div>
+
+          <div
+            className="h-4 w-full flex overflow-hidden"
+            style={{
+              backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+              border: "2px solid var(--fin-border, #111827)",
+            }}
+            role="img"
+            aria-label="Barra de composição da renda mensal"
+          >
+            {compositionSegments.map((seg) =>
+              seg.widthPct > 0 ? (
+                <div
+                  key={seg.key}
+                  title={`${seg.label}: ${seg.incomePct}% (${hide ? "R$ •••••" : formatBRL(seg.cents)})`}
+                  style={{
+                    width: `${seg.widthPct}%`,
+                    backgroundColor: seg.color,
+                  }}
+                />
+              ) : null
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {compositionSegments.map((seg) => (
+              <span
+                key={seg.key}
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold tabular-nums"
+              >
+                <span
+                  className="h-2.5 w-2.5 shrink-0 inline-block"
+                  style={{
+                    backgroundColor: seg.color,
+                    border: "1px solid var(--fin-border, #111827)",
+                  }}
+                />
+                <span>{seg.label}</span>
+                <span style={{ color: "var(--fin-text-muted, #4B5563)" }}>{seg.incomePct}%</span>
+              </span>
+            ))}
           </div>
         </div>
 
@@ -827,15 +1295,15 @@ export default function PlanoPage() {
                 Atenção! Seu plano está {formatBRL(Math.abs(summary.freeCashCents), { hide })} acima da renda prevista.
               </p>
               <p className="opacity-95 font-normal">
-                Sugestão: reduza temporariamente algum envelope de categoria, ajuste prazos das metas ou revise novas parcelas no cartão.
+                Sugestão: reduza temporariamente algum envelope de categoria, ajuste prazos das metas ou revise gastos no cartão.
               </p>
             </div>
           </div>
         ) : null}
 
-        {/* HP & MP Bars */}
+        {/* HP & MP Bars + Realizado do Extrato */}
         <div
-          className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3"
+          className="space-y-3 p-3"
           style={{
             backgroundColor: "var(--fin-surface, #FFFFFF)",
             borderWidth: "2px",
@@ -844,33 +1312,67 @@ export default function PlanoPage() {
             borderRadius: "var(--fin-border-radius, 6px)",
           }}
         >
-          <PixelBar
-            icon="heart"
-            label="HP do Mês (Saúde)"
-            rightLabel={`${summary.hpPercent}% • Gasto ${formatBRL(actualSpentCents, { hide, compact: true })}`}
-            value={summary.hpPercent}
-            max={100}
-            color={getHpColor(summary.hpStatus)}
-            pulse={summary.hpStatus === "critical"}
-            segments={10}
-          />
-          <PixelBar
-            icon="sparkle"
-            label="MP das Metas & Aportes"
-            rightLabel={`${summary.mpPercent}% • Guardado ${formatBRL(actualSavedCents, { hide, compact: true })}`}
-            value={summary.mpPercent}
-            max={100}
-            color="var(--fin-mp-color, #2563EB)"
-            segments={10}
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <PixelBar
+              icon="heart"
+              label="HP do Mês (Saúde)"
+              rightLabel={`${summary.hpPercent}% • Real ${formatBRL(actualSpentCents, { hide, compact: true })}`}
+              value={summary.hpPercent}
+              max={100}
+              color={getHpColor(summary.hpStatus)}
+              pulse={summary.hpStatus === "critical"}
+              segments={10}
+            />
+            <PixelBar
+              icon="sparkle"
+              label="MP das Metas & Aportes"
+              rightLabel={`${summary.mpPercent}% • Guardado ${formatBRL(actualSavedCents, { hide, compact: true })}`}
+              value={summary.mpPercent}
+              max={100}
+              color="var(--fin-mp-color, #2563EB)"
+              segments={10}
+            />
+          </div>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 text-[11px] font-semibold tabular-nums"
+            style={{
+              borderTop: "1px dashed color-mix(in srgb, var(--fin-border, #111827) 35%, transparent)",
+              color: "var(--fin-text-muted, #4B5563)",
+            }}
+          >
+            <span>
+              Extrato Débito/Pix:{" "}
+              <strong style={{ color: "var(--fin-text, #111827)" }}>
+                {formatBRL(actualDebitExpenseMonthCents, { hide })}
+              </strong>
+            </span>
+            <span>
+              Faturas Cartão:{" "}
+              <strong style={{ color: "var(--fin-accent, #7C3AED)" }}>
+                {formatBRL(cardInvoicesTotalCents, { hide })}
+              </strong>
+            </span>
+            <span>
+              Saída Real Total:{" "}
+              <strong style={{ color: "var(--fin-expense-color, #B91C1C)" }}>
+                {formatBRL(actualSpentCents, { hide })}
+              </strong>
+            </span>
+          </div>
         </div>
 
         {/* 6-pillar breakdown */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
           {[
-            { label: "Renda Total", value: totalIncomeCents, icon: "coin" as PixelIconName, tone: "var(--fin-income-color, #15803D)" },
+            {
+              label: usingActualIncomeFallback ? "Renda Real (Extrato)" : "Renda Total",
+              value: totalIncomeCents,
+              icon: "coin" as PixelIconName,
+              tone: "var(--fin-income-color, #15803D)",
+            },
             { label: "Contas Fixas", value: fixedBillsCents, icon: "receipt" as PixelIconName, tone: "var(--fin-text, #111827)" },
-            { label: "Parcelas Cartão", value: cardInstallmentsCents, icon: "card" as PixelIconName, tone: "var(--fin-accent, #7C3AED)" },
+            { label: "Faturas Cartão", value: cardInvoicesTotalCents, icon: "card" as PixelIconName, tone: "var(--fin-accent, #7C3AED)" },
             { label: "Investimentos", value: investmentsCents, icon: "gem" as PixelIconName, tone: "var(--fin-mp-color, #2563EB)" },
             { label: "Metas do Mês", value: goalsMonthlyCents, icon: "target" as PixelIconName, tone: "#D97706" },
             { label: "Envelopes", value: envelopesTotalCents, icon: "potion" as PixelIconName, tone: "var(--fin-primary, #EC4899)" },
@@ -898,9 +1400,18 @@ export default function PlanoPage() {
         </div>
 
         {/* Action Buttons */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
           <PixelButton
             variant="primary"
+            size="sm"
+            icon="bot"
+            fullWidth
+            onClick={() => setSmartPlanOpen(true)}
+          >
+            Plano Inteligente (3m)
+          </PixelButton>
+          <PixelButton
+            variant="secondary"
             size="sm"
             icon="sparkle"
             fullWidth
@@ -991,7 +1502,11 @@ export default function PlanoPage() {
                     Rendas do Mês
                   </h2>
                   <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Total previsto: {formatBRL(totalIncomeCents, { hide })}
+                    {plannedIncomeCents > 0 && actualIncomeMonthCents > 0
+                      ? `Planejado: ${formatBRL(plannedIncomeCents, { hide })} • Recebido no extrato: ${formatBRL(actualIncomeMonthCents, { hide })}`
+                      : usingActualIncomeFallback
+                        ? `Renda Real do Extrato: ${formatBRL(actualIncomeMonthCents, { hide })}`
+                        : `Total previsto: ${formatBRL(totalIncomeCents, { hide })}`}
                   </p>
                 </div>
               </div>
@@ -1007,14 +1522,33 @@ export default function PlanoPage() {
 
             {monthIncomes.length === 0 ? (
               <div
-                className="p-4 text-center text-xs"
+                className="p-4 text-center text-xs space-y-2"
                 style={{
                   backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
                   border: "2px dashed var(--fin-border, #111827)",
                   color: "var(--fin-text-muted, #4B5563)",
                 }}
               >
-                Nenhuma renda cadastrada para este mês. Adicione seu salário ou ganhos extras!
+                {usingActualIncomeFallback ? (
+                  <>
+                    <p className="font-bold" style={{ color: "var(--fin-text, #111827)" }}>
+                      Detectamos {formatBRL(actualIncomeMonthCents, { hide })} de entradas no seu Extrato neste mês!
+                    </p>
+                    <div className="flex justify-center">
+                      <PixelButton
+                        variant="secondary"
+                        size="sm"
+                        icon="check"
+                        loading={submitting}
+                        onClick={() => void handleFixActualIncome()}
+                      >
+                        Fixar renda no Plano
+                      </PixelButton>
+                    </div>
+                  </>
+                ) : (
+                  <p>Nenhuma renda cadastrada para este mês. Adicione seu salário ou ganhos extras!</p>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1201,7 +1735,7 @@ export default function PlanoPage() {
             )}
           </PixelCard>
 
-          {/* 3. Parcelas do Cartão no Mês */}
+          {/* 3. Faturas dos Cartões no Mês */}
           <PixelCard padding="md" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -1211,10 +1745,10 @@ export default function PlanoPage() {
                     className="text-base font-bold leading-tight truncate"
                     style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
                   >
-                    Parcelas do Cartão no Mês
+                    Faturas dos Cartões no Mês
                   </h2>
                   <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Importado automaticamente • Total {formatBRL(cardInstallmentsCents, { hide })}
+                    Fatura completa • Total {formatBRL(cardInvoicesTotalCents, { hide })}
                   </p>
                 </div>
               </div>
@@ -1233,7 +1767,7 @@ export default function PlanoPage() {
               </Link>
             </div>
 
-            {monthInstallments.length === 0 ? (
+            {cardInvoicesSummary.byCard.length === 0 ? (
               <div
                 className="p-4 text-center text-xs"
                 style={{
@@ -1242,57 +1776,122 @@ export default function PlanoPage() {
                   color: "var(--fin-text-muted, #4B5563)",
                 }}
               >
-                Nenhuma parcela de cartão prevista para {formatMonthLabel(selectedMonth)}.
+                Nenhuma fatura de cartão prevista para {formatMonthLabel(selectedMonth)}.
               </div>
             ) : (
-              <div className="space-y-2">
-                {monthInstallments.map((inst) => {
-                  const purchase = purchaseMap.get(inst.purchase_id);
-                  const card = cardMap.get(inst.card_id);
-                  return (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {cardInvoicesSummary.byCard.map((cardInv) => (
                     <div
-                      key={inst.id}
-                      className="flex items-center justify-between gap-2 p-2.5"
+                      key={cardInv.cardId}
+                      className="flex items-center justify-between gap-2 p-3"
                       style={{
                         backgroundColor: "var(--fin-surface, #FFFFFF)",
                         border: "2px solid var(--fin-border, #111827)",
+                        borderLeftWidth: "6px",
+                        borderLeftColor: cardInv.color || "var(--fin-accent, #7C3AED)",
                         borderRadius: "var(--fin-border-radius, 6px)",
                       }}
                     >
                       <div className="min-w-0">
-                        <p className="text-sm font-bold truncate">
-                          {purchase?.user_label ?? "Compra parcelada"}
+                        <p className="text-sm font-bold truncate">{cardInv.cardName}</p>
+                        <p className="text-[11px] truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                          {cardInv.bankName}
                         </p>
-                        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                          <PixelBadge variant="accent" icon="card">
-                            {card?.name ?? "Cartão"}
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                          <PixelBadge variant="expense" icon="calendar">
+                            Vence dia {cardInv.dueDay}
                           </PixelBadge>
                           <PixelBadge variant="muted">
-                            Parcela {inst.installment_number}/{inst.total_installments}
-                          </PixelBadge>
-                          <PixelBadge
-                            variant={
-                              inst.status === "paid"
-                                ? "income"
-                                : inst.status === "reconciled"
-                                  ? "warning"
-                                  : "default"
-                            }
-                          >
-                            {inst.status === "paid"
-                              ? "Paga"
-                              : inst.status === "reconciled"
-                                ? "Conciliada"
-                                : "Planejada"}
+                            {cardInv.itemCount} {cardInv.itemCount === 1 ? "item" : "itens"}
                           </PixelBadge>
                         </div>
                       </div>
-                      <span className="text-sm font-bold tabular-nums shrink-0">
-                        {formatBRL(inst.amount_cents, { hide })}
+                      <span
+                        className="text-base font-bold tabular-nums shrink-0"
+                        style={{ color: "var(--fin-accent, #7C3AED)" }}
+                      >
+                        {formatBRL(cardInv.totalCents, { hide })}
                       </span>
                     </div>
-                  );
-                })}
+                  ))}
+                </div>
+
+                {monthInstallments.length > 0 ? (
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowCardItems((v) => !v)}
+                      className="w-full min-h-[38px] px-3 py-1.5 flex items-center justify-between text-xs font-bold cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                        border: "2px solid var(--fin-border, #111827)",
+                        borderRadius: "var(--fin-border-radius, 6px)",
+                      }}
+                    >
+                      <span>
+                        {showCardItems
+                          ? "Ocultar lançamentos das faturas"
+                          : `Ver lançamentos das faturas (${monthInstallments.length})`}
+                      </span>
+                      <PixelIcon name={showCardItems ? "chevron-left" : "chevron-right"} size={14} />
+                    </button>
+
+                    {showCardItems ? (
+                      <div className="space-y-1.5">
+                        {monthInstallments.map((inst) => {
+                          const purchase = purchaseMap.get(inst.purchase_id);
+                          const card = cardMap.get(inst.card_id);
+                          return (
+                            <div
+                              key={inst.id}
+                              className="flex items-center justify-between gap-2 p-2.5"
+                              style={{
+                                backgroundColor: "var(--fin-surface, #FFFFFF)",
+                                border: "2px solid var(--fin-border, #111827)",
+                                borderRadius: "var(--fin-border-radius, 6px)",
+                              }}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold truncate">
+                                  {purchase?.user_label ?? "Compra no cartão"}
+                                </p>
+                                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                  <PixelBadge variant="accent" icon="card">
+                                    {card?.name ?? "Cartão"}
+                                  </PixelBadge>
+                                  <PixelBadge variant="muted">
+                                    {inst.total_installments > 1
+                                      ? `Parcela ${inst.installment_number}/${inst.total_installments}`
+                                      : "À vista"}
+                                  </PixelBadge>
+                                  <PixelBadge
+                                    variant={
+                                      inst.status === "paid"
+                                        ? "income"
+                                        : inst.status === "reconciled"
+                                          ? "warning"
+                                          : "default"
+                                    }
+                                  >
+                                    {inst.status === "paid"
+                                      ? "Paga"
+                                      : inst.status === "reconciled"
+                                        ? "Conciliada"
+                                        : "Aberta"}
+                                  </PixelBadge>
+                                </div>
+                              </div>
+                              <span className="text-xs font-bold tabular-nums shrink-0">
+                                {formatBRL(inst.amount_cents, { hide })}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             )}
           </PixelCard>
@@ -1520,6 +2119,83 @@ export default function PlanoPage() {
                 })}
               </div>
             )}
+
+            {/* Unbudgeted Real Spending Categories */}
+            {unbudgetedCategories.length > 0 ? (
+              <div
+                className="p-3 space-y-2.5"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                  border: "2px dashed var(--fin-border, #111827)",
+                  borderRadius: "var(--fin-border-radius, 6px)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <PixelIcon name="alert" size={15} color="#D97706" />
+                    <p className="text-xs font-bold">
+                      Gastos reais sem envelope neste mês ({unbudgetedCategories.length})
+                    </p>
+                  </div>
+                  <span className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    Detectado no Extrato
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {unbudgetedCategories.map((item) => (
+                    <div
+                      key={item.category.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5"
+                      style={{
+                        backgroundColor: "var(--fin-surface, #FFFFFF)",
+                        border: "2px solid var(--fin-border, #111827)",
+                        borderRadius: "var(--fin-border-radius, 6px)",
+                      }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="h-8 w-8 flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                            border: "2px solid var(--fin-border, #111827)",
+                          }}
+                        >
+                          <PixelIcon
+                            name={(item.category.icon as PixelIconName) ?? "tag"}
+                            size={15}
+                            color={item.category.color}
+                          />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold truncate">{item.category.name}</p>
+                          <p className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                            Gasto real: {formatBRL(item.spentCents, { hide })} • Média 3m:{" "}
+                            {formatBRL(item.average3mCents, { hide })}
+                          </p>
+                        </div>
+                      </div>
+
+                      <PixelButton
+                        variant="secondary"
+                        size="sm"
+                        icon="plus"
+                        loading={submitting}
+                        onClick={() =>
+                          void handleQuickCreateEnvelope(
+                            item.category.id,
+                            item.suggestedLimitCents
+                          )
+                        }
+                        className="shrink-0"
+                      >
+                        Criar limite (média 3m)
+                      </PixelButton>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </PixelCard>
         </div>
       ) : null}
@@ -1715,7 +2391,7 @@ export default function PlanoPage() {
                     Projeção dos Próximos 6 Meses
                   </h2>
                   <p className="text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Contas fixas + parcelas já agendadas no cartão vs. renda prevista.
+                    Contas fixas + faturas completas dos cartões vs. renda prevista.
                   </p>
                 </div>
               </div>
@@ -1724,13 +2400,13 @@ export default function PlanoPage() {
             <PixelBarChart
               data={projectionChartData}
               height={230}
-              valueLabel="Fixas + Parcelas"
+              valueLabel="Fixas + Faturas"
               secondaryLabel="Renda Prevista"
               secondaryColor="var(--fin-income-color, #15803D)"
               formatValue={(val) =>
                 hide ? "R$ •••••" : formatBRL(Math.round(val * 100))
               }
-              emptyMessage="Adicione contas fixas ou compras parceladas para projetar os próximos meses."
+              emptyMessage="Adicione contas fixas ou compras no cartão para projetar os próximos meses."
             />
           </PixelCard>
 
@@ -1755,7 +2431,7 @@ export default function PlanoPage() {
                   >
                     <th className="py-2 pr-2 text-left font-bold">Mês</th>
                     <th className="py-2 px-1.5 text-right font-bold">Fixas</th>
-                    <th className="py-2 px-1.5 text-right font-bold">Parcelas</th>
+                    <th className="py-2 px-1.5 text-right font-bold">Faturas</th>
                     <th className="py-2 px-1.5 text-right font-bold">Sobra Est.</th>
                     <th className="py-2 pl-1.5 text-right font-bold">Clima</th>
                   </tr>
@@ -1775,7 +2451,7 @@ export default function PlanoPage() {
                         {formatBRL(row.fixedBillsCents, { hide, compact: true })}
                       </td>
                       <td className="py-2.5 px-1.5 text-right tabular-nums whitespace-nowrap">
-                        {formatBRL(row.installmentsCents, { hide, compact: true })}
+                        {formatBRL(row.invoicesCents, { hide, compact: true })}
                       </td>
                       <td
                         className="py-2.5 px-1.5 text-right font-bold tabular-nums whitespace-nowrap"
@@ -2354,6 +3030,240 @@ export default function PlanoPage() {
             </PixelButton>
           </div>
         </form>
+      </PixelModal>
+
+      {/* MODAL: PLANO INTELIGENTE (3 MESES) */}
+      <PixelModal
+        open={smartPlanOpen}
+        onClose={() => setSmartPlanOpen(false)}
+        title="Montar Plano Inteligente (3m)"
+        subtitle="Detectamos sua renda, contas recorrentes e médias reais dos últimos 3 meses"
+        icon="bot"
+        maxWidthClass="sm:max-w-xl"
+        footer={
+          <div className="flex justify-end gap-2">
+            <PixelButton variant="ghost" size="sm" onClick={() => setSmartPlanOpen(false)}>
+              Fechar
+            </PixelButton>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          {/* 1. Renda Média (3m) */}
+          <div
+            className="p-3 space-y-2.5"
+            style={{
+              backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+              border: "2px solid var(--fin-border, #111827)",
+              borderRadius: "var(--fin-border-radius, 6px)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <PixelIcon name="coin" size={18} color="var(--fin-income-color, #15803D)" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold truncate">1. Renda Média Detectada</h3>
+                  <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {averageIncome3m.monthsCount > 0
+                      ? `Baseado em ${averageIncome3m.monthsCount} ${averageIncome3m.monthsCount === 1 ? "mês" : "meses"} de entradas no Extrato`
+                      : "Nenhuma entrada registrada nos últimos 3 meses"}
+                  </p>
+                </div>
+              </div>
+              {averageIncome3m.averageCents > 0 ? (
+                <span
+                  className="text-sm font-bold tabular-nums shrink-0"
+                  style={{ color: "var(--fin-income-color, #15803D)" }}
+                >
+                  {formatBRL(averageIncome3m.averageCents, { hide })}
+                </span>
+              ) : null}
+            </div>
+
+            {averageIncome3m.averageCents > 0 ? (
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                icon="plus"
+                fullWidth
+                loading={submitting}
+                onClick={() => void handleAddSmartIncome()}
+              >
+                Adicionar como Renda
+              </PixelButton>
+            ) : null}
+          </div>
+
+          {/* 2. Contas Fixas Recorrentes Detectadas */}
+          <div
+            className="p-3 space-y-2.5"
+            style={{
+              backgroundColor: "var(--fin-surface, #FFFFFF)",
+              border: "2px solid var(--fin-border, #111827)",
+              borderRadius: "var(--fin-border-radius, 6px)",
+            }}
+          >
+            <div className="flex items-center gap-2">
+              <PixelIcon name="receipt" size={18} color="var(--fin-primary, #EC4899)" />
+              <div>
+                <h3 className="text-sm font-bold">2. Contas Fixas Recorrentes</h3>
+                <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                  Cobranças que se repetiram em 2 ou mais meses no seu histórico
+                </p>
+              </div>
+            </div>
+
+            {recurringSuggestions.length === 0 ? (
+              <p className="text-xs py-2" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Nenhuma nova conta recorrente detectada (ou todas já estão no seu checklist!).
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {recurringSuggestions.map((sug) => {
+                  const isAdded = Boolean(addedSmartBills[sug.key]);
+                  return (
+                    <div
+                      key={sug.key}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5"
+                      style={{
+                        backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                        border: "2px solid var(--fin-border, #111827)",
+                        borderRadius: "var(--fin-border-radius, 6px)",
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold truncate">{sug.name}</p>
+                        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          <PixelBadge variant="muted" icon="calendar">
+                            Dia {sug.typicalDueDay}
+                          </PixelBadge>
+                          <PixelBadge variant="accent">
+                            {sug.monthsDetected} meses
+                          </PixelBadge>
+                          <span className="text-xs font-bold tabular-nums">
+                            {formatBRL(sug.averageAmountCents, { hide })}
+                          </span>
+                        </div>
+                      </div>
+                      <PixelButton
+                        variant={isAdded ? "ghost" : "secondary"}
+                        size="sm"
+                        icon={isAdded ? "check" : "plus"}
+                        disabled={isAdded}
+                        loading={submitting}
+                        onClick={() => void handleAddSmartBill(sug)}
+                        className="shrink-0"
+                      >
+                        {isAdded ? "Adicionada" : "Adicionar conta fixa"}
+                      </PixelButton>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Envelopes Sugeridos (Média 3 meses) */}
+          <div
+            className="p-3 space-y-2.5"
+            style={{
+              backgroundColor: "var(--fin-surface, #FFFFFF)",
+              border: "2px solid var(--fin-border, #111827)",
+              borderRadius: "var(--fin-border-radius, 6px)",
+            }}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <PixelIcon name="potion" size={18} color="var(--fin-primary, #EC4899)" />
+                <div>
+                  <h3 className="text-sm font-bold">3. Envelopes Sugeridos (Média 3m)</h3>
+                  <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    Limites realistas baseados no seu gasto real por categoria
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={smartChallenge10}
+                onClick={() => setSmartChallenge10((v) => !v)}
+                className="min-h-[38px] px-2.5 py-1.5 inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer self-start sm:self-auto"
+                style={{
+                  backgroundColor: smartChallenge10
+                    ? "var(--fin-income-color, #15803D)"
+                    : "var(--fin-surface-alt, #FEF3C7)",
+                  color: smartChallenge10 ? "#FFFFFF" : "var(--fin-text, #111827)",
+                  border: "2px solid var(--fin-border, #111827)",
+                  borderRadius: "var(--fin-border-radius, 6px)",
+                }}
+              >
+                <PixelIcon
+                  name={smartChallenge10 ? "check" : "sparkle"}
+                  size={13}
+                  color={smartChallenge10 ? "#FFFFFF" : "var(--fin-primary, #EC4899)"}
+                />
+                <span>-10% Desafio Economia</span>
+              </button>
+            </div>
+
+            {envelopeSuggestions3m.length === 0 ? (
+              <p className="text-xs py-2" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Categorize algumas despesas no Extrato para receber sugestões automáticas de envelopes.
+              </p>
+            ) : (
+              <>
+                <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-1">
+                  {envelopeSuggestions3m.map((sug) => {
+                    const adjustedLimit = getAdjustedSmartLimit(sug.suggestedLimitCents);
+                    return (
+                      <div
+                        key={sug.categoryId}
+                        className="flex items-center justify-between gap-2 px-2.5 py-2"
+                        style={{
+                          backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                          border: "2px solid var(--fin-border, #111827)",
+                          borderRadius: "var(--fin-border-radius, 6px)",
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold truncate">{sug.categoryName}</p>
+                          <p className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                            Média real: {formatBRL(sug.averageMonthlyCents, { hide })}/mês ({sug.monthsActive}m)
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p
+                            className="text-xs font-bold tabular-nums"
+                            style={{ color: "var(--fin-primary, #EC4899)" }}
+                          >
+                            {formatBRL(adjustedLimit, { hide })}
+                          </p>
+                          {smartChallenge10 ? (
+                            <p className="text-[10px] font-bold" style={{ color: "var(--fin-income-color, #15803D)" }}>
+                              -10% aplicado
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <PixelButton
+                  variant="primary"
+                  size="sm"
+                  icon="chest"
+                  fullWidth
+                  loading={submitting}
+                  onClick={() => void handleApplyAllSmartEnvelopes()}
+                >
+                  Aplicar todos os envelopes ({envelopeSuggestions3m.length})
+                </PixelButton>
+              </>
+            )}
+          </div>
+        </div>
       </PixelModal>
 
       {/* MODAL: CONFIGURAR ENVELOPE */}

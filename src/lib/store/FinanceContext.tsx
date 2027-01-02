@@ -52,6 +52,47 @@ import type {
 const DEMO_STORAGE_KEY = "financee_demo_state_v2";
 const THEME_STORAGE_KEY = "financee_theme_v2";
 const USER_CACHE_PREFIX = "financee_user_cache_v1_";
+const CUSTOM_CARDS_KEY = "financee_custom_cards_v1";
+
+function getCustomizedCardIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_CARDS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? new Set(arr.filter((v): v is string => typeof v === "string")) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function markCardCustomized(cardId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const set = getCustomizedCardIds();
+    set.add(cardId);
+    window.localStorage.setItem(CUSTOM_CARDS_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore
+  }
+}
+
+function defaultBankBrandColor(institutionName: string): string {
+  const n = institutionName.toLowerCase();
+  if (n.includes("inter")) return "#F97316";
+  if (n.includes("brasil") || n === "bb") return "#EAB308";
+  if (n.includes("nubank") || n.includes("nu ")) return "#8B5CF6";
+  if (n.includes("itaú") || n.includes("itau")) return "#EA580C";
+  if (n.includes("bradesco")) return "#DC2626";
+  if (n.includes("santander")) return "#B91C1C";
+  if (n.includes("c6")) return "#1F2937";
+  if (n.includes("btg")) return "#1D4ED8";
+  if (n.includes("caixa")) return "#2563EB";
+  if (n.includes("mercado pago")) return "#0284C7";
+  if (n.includes("picpay")) return "#16A34A";
+  if (n.includes("xp")) return "#111827";
+  return "#6366F1";
+}
 
 interface UserCachePayload {
   savedAt: number;
@@ -255,6 +296,15 @@ interface FinanceContextValue {
   autoCategorizeExistingTransactions: () => Promise<number>;
   // Cards & Installments
   addCard: (input: AddCardInput) => Promise<void>;
+  updateCard: (
+    cardId: string,
+    patch: Partial<
+      Pick<
+        CreditCard,
+        "name" | "color" | "sprite" | "closing_day" | "due_day" | "credit_limit_cents"
+      >
+    >
+  ) => Promise<void>;
   deleteCard: (cardId: string) => Promise<void>;
   addCardPurchase: (input: AddCardPurchaseInput) => Promise<void>;
   updateCardPurchaseLabel: (
@@ -290,6 +340,15 @@ interface FinanceContextValue {
   claimGoalMilestone: (goalId: string, milestone: number) => Promise<void>;
   // Accounts & Banks
   addAccount: (input: Omit<Account, "id" | "user_id" | "is_archived">) => Promise<void>;
+  updateAccountVisual: (
+    accountId: string,
+    patch: Partial<Pick<Account, "name" | "color" | "sprite" | "institution_name">>
+  ) => Promise<void>;
+  updateBankColor: (
+    connectionId: string,
+    color: string,
+    institutionName?: string
+  ) => Promise<void>;
   deleteAccount: (accountId: string) => Promise<void>;
   addBankConnection: (input: {
     provider: "pluggy" | "meupluggy" | "sandbox" | "manual";
@@ -1233,6 +1292,112 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     return updates.length;
   }, [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]);
 
+  const updateCard = useCallback(
+    async (
+      cardId: string,
+      patch: Partial<
+        Pick<
+          CreditCard,
+          "name" | "color" | "sprite" | "closing_day" | "due_day" | "credit_limit_cents"
+        >
+      >
+    ) => {
+      markCardCustomized(cardId);
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          cards: prev.cards.map((c) => (c.id === cardId ? { ...c, ...patch } : c)),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        const { error } = await supabase.from("cards").update(patch).eq("id", cardId);
+        if (error) {
+          console.error("Erro ao atualizar cartão:", error.message);
+        }
+      }
+      pushToast({ message: "Cartão personalizado com sucesso!", variant: "success" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const updateAccountVisual = useCallback(
+    async (
+      accountId: string,
+      patch: Partial<Pick<Account, "name" | "color" | "sprite" | "institution_name">>
+    ) => {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, ...patch } : a)),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        const { error } = await supabase.from("accounts").update(patch).eq("id", accountId);
+        if (error) console.error("Erro ao atualizar conta:", error.message);
+      }
+      pushToast({ message: "Conta personalizada!", variant: "success" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const updateBankColor = useCallback(
+    async (connectionId: string, color: string, institutionName?: string) => {
+      const current = stateRef.current;
+      const conn = current.bankConnections.find((c) => c.id === connectionId);
+      if (!conn) return;
+      const nextName = institutionName?.trim() || conn.institution_name;
+
+      const affectedAccIds = current.accounts
+        .filter(
+          (a) =>
+            a.bank_connection_id === connectionId ||
+            a.institution_name.toLowerCase() === conn.institution_name.toLowerCase()
+        )
+        .map((a) => a.id);
+
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          bankConnections: prev.bankConnections.map((c) =>
+            c.id === connectionId ? { ...c, institution_name: nextName } : c
+          ),
+          accounts: prev.accounts.map((a) =>
+            affectedAccIds.includes(a.id)
+              ? { ...a, color, institution_name: nextName }
+              : a
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+
+      if (!next.isDemo) {
+        const supabase = createClient();
+        if (nextName !== conn.institution_name) {
+          await supabase
+            .from("bank_connections")
+            .update({ institution_name: nextName })
+            .eq("id", connectionId);
+        }
+        if (affectedAccIds.length > 0) {
+          await supabase
+            .from("accounts")
+            .update({ color, institution_name: nextName })
+            .in("id", affectedAccIds);
+        }
+      }
+
+      pushToast({ message: `Cor de ${nextName} atualizada em todo o app!`, variant: "success" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
   const updateCardPurchaseLabel = useCallback(
     async (purchaseId: string, userLabel: string, categoryId: string | null) => {
       const trimmed = userLabel.trim();
@@ -2167,7 +2332,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             institution_name: conn.institution_name,
             type: mappedType,
             balance_cents: real.balanceCents,
-            color: "#6366F1",
+            color: defaultBankBrandColor(conn.institution_name),
             sprite: "bank",
             is_archived: false,
           };
@@ -2247,7 +2412,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             credit_limit_cents: c.creditLimitCents,
             closing_day: c.closingDay,
             due_day: c.dueDay,
-            color: "#7C3AED",
+            color: defaultBankBrandColor(c.bankName),
             sprite: "card",
             is_open_finance: true,
             is_archived: false,
@@ -2259,16 +2424,20 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (match && !newCards.includes(match)) {
+          const isCustomized = getCustomizedCardIds().has(match.id);
           const updated: CreditCard = {
             ...match,
             account_id: linkedAccountId ?? match.account_id,
-            name: c.name || match.name,
+            name: isCustomized ? match.name : c.name || match.name,
             bank_name: c.bankName || match.bank_name,
-            last_four: c.lastFour || match.last_four,
-            credit_limit_cents:
-              c.creditLimitCents > 0 ? c.creditLimitCents : match.credit_limit_cents,
-            closing_day: c.closingDay || match.closing_day,
-            due_day: c.dueDay || match.due_day,
+            last_four: c.lastFour !== "0000" ? c.lastFour : match.last_four,
+            credit_limit_cents: isCustomized
+              ? match.credit_limit_cents
+              : c.creditLimitCents > 0
+                ? c.creditLimitCents
+                : match.credit_limit_cents,
+            closing_day: isCustomized ? match.closing_day : c.closingDay || match.closing_day,
+            due_day: isCustomized ? match.due_day : c.dueDay || match.due_day,
             is_archived: false,
           };
           const idx = workingCards.findIndex((card) => card.id === match!.id);
@@ -2944,6 +3113,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       importBankTransactions,
       autoCategorizeExistingTransactions,
       addCard,
+      updateCard,
       deleteCard,
       addCardPurchase,
       updateCardPurchaseLabel,
@@ -2965,6 +3135,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       contributeToGoal,
       claimGoalMilestone,
       addAccount,
+      updateAccountVisual,
+      updateBankColor,
       deleteAccount,
       addBankConnection,
       syncBankConnection,
@@ -2998,6 +3170,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       importBankTransactions,
       autoCategorizeExistingTransactions,
       addCard,
+      updateCard,
       deleteCard,
       addCardPurchase,
       updateCardPurchaseLabel,
@@ -3019,6 +3192,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       contributeToGoal,
       claimGoalMilestone,
       addAccount,
+      updateAccountVisual,
+      updateBankColor,
       deleteAccount,
       addBankConnection,
       syncBankConnection,

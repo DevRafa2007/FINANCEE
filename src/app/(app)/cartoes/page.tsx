@@ -75,6 +75,9 @@ const CARD_SPRITE_OPTIONS: ReadonlyArray<{ value: PixelIconName; label: string }
   { value: "crown", label: "Coroa" },
   { value: "flame", label: "Chama" },
   { value: "bolt", label: "Raio" },
+  { value: "shield", label: "Escudo" },
+  { value: "coin", label: "Moeda" },
+  { value: "star", label: "Estrela" },
 ];
 
 const INSTALLMENT_PRESETS = [1, 2, 3, 6, 10, 12] as const;
@@ -361,6 +364,7 @@ export default function CartoesPage() {
     state: fullState,
     bankFilter,
     addCard,
+    updateCard,
     deleteCard,
     addCardPurchase,
     updateCardPurchaseLabel,
@@ -392,6 +396,7 @@ export default function CartoesPage() {
 
   // Modals
   const [newCardModalOpen, setNewCardModalOpen] = useState(false);
+  const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [newPurchaseModalOpen, setNewPurchaseModalOpen] = useState(false);
   const [simulatorModalOpen, setSimulatorModalOpen] = useState(false);
   const [purchasePrefill, setPurchasePrefill] = useState<SimulatorPrefill | null>(null);
@@ -1199,6 +1204,19 @@ export default function CartoesPage() {
                   Limite acima de 80%!
                 </PixelBadge>
               )}
+              {selectedCard && (
+                <PixelButton
+                  variant="secondary"
+                  size="sm"
+                  icon="edit"
+                  onClick={() => {
+                    playSfx("click");
+                    setEditingCard(selectedCard);
+                  }}
+                >
+                  Editar Cartão
+                </PixelButton>
+              )}
               {selectedCard &&
                 (confirmDeleteCardId === selectedCard.id ? (
                   <div className="flex items-center gap-1">
@@ -1944,6 +1962,16 @@ export default function CartoesPage() {
         }}
       />
 
+      {/* Modal 1B: Personalizar Cartão (funciona para Manual e Open Finance) */}
+      <EditCardModal
+        card={editingCard}
+        onClose={() => setEditingCard(null)}
+        onSubmit={async (cardId, patch) => {
+          await updateCard(cardId, patch);
+          setEditingCard(null);
+        }}
+      />
+
       {/* Modal: Editar Legenda & Categoria da Compra */}
       <PixelModal
         open={Boolean(editingPurchase)}
@@ -2310,7 +2338,7 @@ function NewCardModal({ open, onClose, onSubmit }: NewCardModalProps) {
         {/* Sprite Picker */}
         <div className="space-y-1.5">
           <span className="block text-xs font-bold uppercase tracking-wide">Ícone do cartão</span>
-          <div className="grid grid-cols-5 gap-2">
+          <div className="grid grid-cols-4 gap-2">
             {CARD_SPRITE_OPTIONS.map((opt) => {
               const active = sprite === opt.value;
               return (
@@ -2365,6 +2393,351 @@ function NewCardModal({ open, onClose, onSubmit }: NewCardModalProps) {
           </PixelButton>
         </div>
       </form>
+    </PixelModal>
+  );
+}
+
+/* ========================================================================== */
+/* Modal 1B: Personalizar Cartão (Manual e Open Finance)                      */
+/* ========================================================================== */
+
+interface EditCardModalProps {
+  card: CreditCard | null;
+  onClose: () => void;
+  onSubmit: (
+    cardId: string,
+    patch: {
+      name?: string;
+      color?: string;
+      sprite?: string;
+      closing_day?: number;
+      due_day?: number;
+      credit_limit_cents?: number;
+    }
+  ) => Promise<void>;
+}
+
+function formatCentsForInput(cents: number): string {
+  const safe = Number.isFinite(cents) && cents >= 0 ? cents : 0;
+  return (safe / 100).toFixed(2).replace(".", ",");
+}
+
+function EditCardModal({ card, onClose, onSubmit }: EditCardModalProps) {
+  const [name, setName] = useState("");
+  const [limitText, setLimitText] = useState("0,00");
+  const [closingDay, setClosingDay] = useState("25");
+  const [dueDay, setDueDay] = useState("3");
+  const [color, setColor] = useState<string>(CARD_COLOR_SWATCHES[0].hex);
+  const [sprite, setSprite] = useState<PixelIconName>("card");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  React.useEffect(() => {
+    if (!card) return;
+    setName(card.name);
+    setLimitText(formatCentsForInput(card.credit_limit_cents));
+    setClosingDay(String(card.closing_day));
+    setDueDay(String(card.due_day));
+    setColor(card.color || CARD_COLOR_SWATCHES[0].hex);
+    const validSprite = CARD_SPRITE_OPTIONS.some((opt) => opt.value === card.sprite)
+      ? (card.sprite as PixelIconName)
+      : "card";
+    setSprite(validSprite);
+    setError(null);
+  }, [card]);
+
+  const previewInk = getCardInkColor(color);
+  const previewDarkInk = previewInk === "#111827";
+
+  function handleClose() {
+    setError(null);
+    onClose();
+  }
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!card) return;
+
+    const cleanName = name.trim();
+    const limitCents = parseBRLToCents(limitText);
+    const closing = Number.parseInt(closingDay, 10);
+    const due = Number.parseInt(dueDay, 10);
+
+    if (!cleanName) {
+      setError("Informe um nome para identificar o cartão.");
+      return;
+    }
+    if (!Number.isFinite(limitCents) || limitCents < 0) {
+      setError("Informe um limite de crédito válido (R$ 0,00 ou maior).");
+      return;
+    }
+    if (!Number.isInteger(closing) || closing < 1 || closing > 31) {
+      setError("Dia de fechamento deve estar entre 1 e 31.");
+      return;
+    }
+    if (!Number.isInteger(due) || due < 1 || due > 31) {
+      setError("Dia de vencimento deve estar entre 1 e 31.");
+      return;
+    }
+
+    setError(null);
+    setSaving(true);
+    try {
+      await onSubmit(card.id, {
+        name: cleanName,
+        color,
+        sprite,
+        closing_day: closing,
+        due_day: due,
+        credit_limit_cents: limitCents,
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <PixelModal
+      open={Boolean(card)}
+      onClose={handleClose}
+      title="Personalizar Cartão"
+      subtitle={
+        card
+          ? `${card.bank_name} • Final ${card.last_four || "0000"}`
+          : undefined
+      }
+      icon="edit"
+    >
+      {card && (
+        <form onSubmit={(e) => void handleSave(e)} className="space-y-3.5">
+          {/* Live Mini Pixel Card Preview */}
+          <div
+            className="p-3.5 flex items-center justify-between gap-3"
+            style={{
+              backgroundColor: color,
+              color: previewInk,
+              border: "var(--fin-border-width, 3px) solid var(--fin-border, #111827)",
+              borderRadius: "var(--fin-border-radius, 6px)",
+              boxShadow: "var(--fin-shadow, 4px 4px 0px #111827)",
+              backgroundImage:
+                "radial-gradient(rgba(255,255,255,0.16) 1.5px, transparent 1.5px)",
+              backgroundSize: "12px 12px",
+            }}
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <p className="text-[10px] font-bold uppercase opacity-80 truncate">
+                  {card.bank_name}
+                </p>
+                <span
+                  className="inline-flex items-center gap-1 px-1 py-0.5 text-[9px] font-bold uppercase"
+                  style={{
+                    backgroundColor: previewDarkInk
+                      ? "rgba(255,255,255,0.75)"
+                      : "rgba(17,24,39,0.55)",
+                    color: previewDarkInk ? "#111827" : "#FFFFFF",
+                    border: "1px solid currentColor",
+                  }}
+                >
+                  <PixelIcon name={card.is_open_finance ? "bank" : "edit"} size={9} />
+                  <span>{card.is_open_finance ? "Open Finance" : "Manual"}</span>
+                </span>
+              </div>
+              <p className="font-pixel-heading text-sm font-bold truncate">
+                {name.trim() || card.name}
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <PixelCreditChip darkInk={previewDarkInk} />
+                <span className="font-mono text-xs font-bold tracking-widest">
+                  •••• {card.last_four || "0000"}
+                </span>
+              </div>
+              <p className="text-[10px] font-bold opacity-85">
+                Fecha dia {closingDay || card.closing_day} · Vence dia {dueDay || card.due_day}
+              </p>
+            </div>
+            <span
+              className="w-10 h-10 flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: previewDarkInk
+                  ? "rgba(255,255,255,0.45)"
+                  : "rgba(0,0,0,0.28)",
+                border: `2px solid ${
+                  previewDarkInk ? "#111827" : "rgba(255,255,255,0.5)"
+                }`,
+              }}
+            >
+              <PixelIcon name={sprite} size={20} color={previewInk} />
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <PixelInput
+              label="Nome do cartão"
+              placeholder="Ex.: Nubank Roxinho"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+            <PixelInput
+              label="Limite de crédito (R$)"
+              inputMode="decimal"
+              placeholder="5.000,00"
+              value={limitText}
+              onChange={(e) => setLimitText(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-2 gap-3">
+              <PixelInput
+                label="Dia de fechamento"
+                type="number"
+                min={1}
+                max={31}
+                value={closingDay}
+                onChange={(e) => setClosingDay(e.target.value)}
+                required
+              />
+              <PixelInput
+                label="Dia de vencimento"
+                type="number"
+                min={1}
+                max={31}
+                value={dueDay}
+                onChange={(e) => setDueDay(e.target.value)}
+                required
+              />
+            </div>
+            <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              Corrija caso o Open Finance tenha trazido datas erradas; suas datas
+              personalizadas ficam protegidas contra sobrescrita.
+            </p>
+          </div>
+
+          {/* Color Swatches + Custom Color Picker */}
+          <div className="space-y-2">
+            <span className="block text-xs font-bold uppercase tracking-wide">
+              Cor do cartão
+            </span>
+            <div className="grid grid-cols-8 gap-2">
+              {CARD_COLOR_SWATCHES.map((swatch) => {
+                const active = color.toLowerCase() === swatch.hex.toLowerCase();
+                return (
+                  <button
+                    key={swatch.hex}
+                    type="button"
+                    aria-label={`Cor ${swatch.label}`}
+                    aria-pressed={active}
+                    onClick={() => setColor(swatch.hex)}
+                    className="h-9 flex items-center justify-center cursor-pointer pixel-press"
+                    style={{
+                      backgroundColor: swatch.hex,
+                      border: active
+                        ? "3px solid var(--fin-border)"
+                        : "2px solid var(--fin-border)",
+                      boxShadow: active ? "0 0 0 2px var(--fin-primary)" : "none",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    {active && (
+                      <PixelIcon name="check" size={14} color={getCardInkColor(swatch.hex)} />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <label
+              className="flex items-center justify-between gap-2 p-2.5 text-xs font-bold cursor-pointer"
+              style={{
+                backgroundColor: "var(--fin-surface-alt)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <span className="flex items-center gap-1.5">
+                <PixelIcon name="palette" size={14} />
+                <span>Cor personalizada</span>
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] uppercase">{color}</span>
+                <input
+                  type="color"
+                  value={color}
+                  onChange={(e) => setColor(e.target.value)}
+                  aria-label="Escolher cor personalizada do cartão"
+                  className="w-8 h-7 cursor-pointer bg-transparent border-0 p-0"
+                />
+              </div>
+            </label>
+          </div>
+
+          {/* Sprite Picker */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-bold uppercase tracking-wide">
+              Ícone do cartão
+            </span>
+            <div className="grid grid-cols-4 gap-2">
+              {CARD_SPRITE_OPTIONS.map((opt) => {
+                const active = sprite === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSprite(opt.value)}
+                    className="min-h-[46px] flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer pixel-press"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--fin-primary)"
+                        : "var(--fin-surface-alt)",
+                      color: active ? "var(--fin-primary-text)" : "var(--fin-text)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <PixelIcon name={opt.value} size={16} />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {error && (
+            <p
+              role="alert"
+              className="text-xs font-bold flex items-center gap-1.5 p-2.5"
+              style={{
+                backgroundColor:
+                  "color-mix(in srgb, var(--fin-expense-color) 12%, var(--fin-surface))",
+                color: "var(--fin-expense-color)",
+                border: "2px solid var(--fin-expense-color)",
+              }}
+            >
+              <PixelIcon name="alert" size={14} className="shrink-0" />
+              <span>{error}</span>
+            </p>
+          )}
+
+          <div className="pt-1 flex gap-2">
+            <PixelButton variant="ghost" onClick={handleClose} className="flex-1">
+              Cancelar
+            </PixelButton>
+            <PixelButton
+              type="submit"
+              variant="primary"
+              icon="check"
+              loading={saving}
+              className="flex-[2]"
+            >
+              Salvar Alterações
+            </PixelButton>
+          </div>
+        </form>
+      )}
     </PixelModal>
   );
 }
