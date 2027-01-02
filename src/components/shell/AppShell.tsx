@@ -88,7 +88,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               }}
               aria-label={copy.menuAriaLabel}
               title={copy.menuTitle}
-              className="w-10 h-10 flex items-center justify-center shrink-0 cursor-pointer pixel-press"
+              className="w-10 h-10 flex items-center justify-center shrink-0 cursor-pointer pixel-press overflow-hidden"
               style={{
                 backgroundColor: "var(--fin-surface-alt)",
                 color: "var(--fin-text)",
@@ -97,7 +97,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 boxShadow: "2px 2px 0px var(--fin-border)",
               }}
             >
-              <PixelIcon name="menu" size={20} />
+              {(tokens.menuButtonStyle ?? "menu") === "mascot" ? (
+                <PixelMascot mascot={tokens.mascot} size={34} />
+              ) : (
+                <PixelIcon name="menu" size={20} />
+              )}
             </button>
 
             <div className="min-w-0">

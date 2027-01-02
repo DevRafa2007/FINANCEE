@@ -1365,6 +1365,71 @@ export default function EstudioPage() {
               </div>
             </div>
           </PixelCard>
+
+          {/* Botão do Menu no Topo (Modular: Ícone de Menu vs Mascote) */}
+          <PixelCard padding="sm" className="space-y-3">
+            <div>
+              <h3 className="font-pixel-heading text-sm font-bold">Botão do Menu no Topo</h3>
+              <p className="text-[11px] mt-0.5" style={{ color: "var(--fin-text-muted)" }}>
+                Escolha se o botão do canto superior esquerdo mostra o ícone de menu ou o seu mascote.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  {
+                    key: "menu" as const,
+                    label: "Ícone de Menu",
+                    desc: "Padrão (mais fácil de achar)",
+                  },
+                  {
+                    key: "mascot" as const,
+                    label: "Meu Mascote",
+                    desc: "Mostra o mascote escolhido",
+                  },
+                ] as const
+              ).map((opt) => {
+                const isSelected = (tokens.menuButtonStyle ?? "menu") === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      playSfx("click");
+                      updateToken("menuButtonStyle", opt.key);
+                    }}
+                    className="p-2.5 flex flex-col items-center text-center gap-1.5 cursor-pointer pixel-press"
+                    style={{
+                      backgroundColor: isSelected
+                        ? "var(--fin-primary)"
+                        : "var(--fin-surface-alt)",
+                      color: isSelected ? "var(--fin-primary-text)" : "var(--fin-text)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <div
+                      className="w-10 h-10 flex items-center justify-center overflow-hidden"
+                      style={{
+                        backgroundColor: "var(--fin-surface)",
+                        color: "var(--fin-text)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      {opt.key === "mascot" ? (
+                        <PixelMascot mascot={tokens.mascot} size={32} />
+                      ) : (
+                        <PixelIcon name="menu" size={20} />
+                      )}
+                    </div>
+                    <span className="text-xs font-bold leading-tight">{opt.label}</span>
+                    <span className="text-[10px] opacity-80 leading-tight">{opt.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </PixelCard>
         </div>
       ) : null}
 
