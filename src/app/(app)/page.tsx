@@ -12,12 +12,14 @@ import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
 import { PixelMascot } from "@/components/pixel/PixelMascot";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import {
+  PixelBarChart,
   PixelStepLineChart,
   type PixelChartPoint,
 } from "@/components/pixel/PixelCharts";
 import { QuickAddModal } from "@/components/shell/QuickAddModal";
 import { BankFilterBar } from "@/components/shell/BankFilterBar";
 import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
+import { analyzeSpendingProfile } from "@/lib/domain/categorizer";
 import {
   addMonths,
   formatBRL,
@@ -33,6 +35,7 @@ import type { Account, Goal, Priority, WidgetKey } from "@/types/finance";
 
 const DEFAULT_WIDGET_ORDER: readonly WidgetKey[] = [
   "treasury",
+  "spending_profile",
   "hp_month",
   "streak",
   "separate_month",
@@ -40,6 +43,16 @@ const DEFAULT_WIDGET_ORDER: readonly WidgetKey[] = [
   "cards_summary",
   "active_goals",
   "mascot_tip",
+];
+
+const SPENDING_WINDOW_OPTIONS: ReadonlyArray<{
+  value: 1 | 3 | 6;
+  shortLabel: string;
+  label: string;
+}> = [
+  { value: 1, shortLabel: "1M", label: "Este mês" },
+  { value: 3, shortLabel: "3M", label: "3 meses" },
+  { value: 6, shortLabel: "6M", label: "6 meses" },
 ];
 
 const WIDGET_META: Record<
@@ -50,6 +63,11 @@ const WIDGET_META: Record<
     label: "Tesouro Total",
     description: "Saldo consolidado, gráfico e ações rápidas",
     icon: "chest",
+  },
+  spending_profile: {
+    label: "Controle de Gastos",
+    description: "Raio-X por categoria (1m, 3m e 6m)",
+    icon: "chart",
   },
   hp_month: {
     label: "HP & MP do Mês",
@@ -114,6 +132,7 @@ export default function HomePage() {
     updateLayout,
     toggleBillPayment,
     loadSampleData,
+    autoCategorizeExistingTransactions,
   } = useFinance();
   const state = useMemo(
     () => filterFinanceStateByBank(fullState, bankFilter),
@@ -125,10 +144,23 @@ export default function HomePage() {
   const [organizerOpen, setOrganizerOpen] = useState(false);
   const [seedingSample, setSeedingSample] = useState(false);
   const [togglingBillId, setTogglingBillId] = useState<string | null>(null);
+  const [spendingWindow, setSpendingWindow] = useState<1 | 3 | 6>(1);
+  const [autoCategorizing, setAutoCategorizing] = useState(false);
 
   const hide = state.profile.privacy_mode;
   const currentMonth = useMemo(() => getCurrentMonthKey(), []);
   const todayISO = useMemo(() => getCurrentDateISO(), []);
+
+  const spendingProfile = useMemo(
+    () =>
+      analyzeSpendingProfile({
+        transactions: state.transactions,
+        categories: state.categories,
+        monthsWindow: spendingWindow,
+        referenceMonth: currentMonth,
+      }),
+    [state.transactions, state.categories, spendingWindow, currentMonth]
+  );
 
   const activeWidgets = useMemo<WidgetKey[]>(() => {
     const raw = state.layout.widgets;
@@ -141,6 +173,9 @@ export default function HomePage() {
       if (validSet.has(key) && !deduped.includes(key)) {
         deduped.push(key);
       }
+    }
+    if (deduped.length === 8 && !deduped.includes("spending_profile")) {
+      deduped.splice(1, 0, "spending_profile");
     }
     return deduped.length > 0 ? deduped : [...DEFAULT_WIDGET_ORDER];
   }, [state.layout.widgets]);
@@ -558,6 +593,15 @@ export default function HomePage() {
     }
   }
 
+  async function handleAutoCategorize() {
+    setAutoCategorizing(true);
+    try {
+      await autoCategorizeExistingTransactions();
+    } finally {
+      setAutoCategorizing(false);
+    }
+  }
+
   // Loading state
   if (loading) {
     return (
@@ -885,6 +929,358 @@ export default function HomePage() {
               >
                 <PixelIcon name="bank" size={18} className="shrink-0" />
                 <span className="truncate">Conectar Banco</span>
+              </Link>
+            </div>
+          </PixelCard>
+        );
+      }
+
+      case "spending_profile": {
+        const topCategories = spendingProfile.byCategory.slice(0, 6);
+        const chartData: PixelChartPoint[] = topCategories.map((cat) => ({
+          label: cat.name.length > 8 ? `${cat.name.slice(0, 7)}.` : cat.name,
+          value: Math.round(cat.totalCents / 100),
+          color: cat.color,
+          meta: `${cat.name} • ${cat.percentage}% (${cat.count} ${
+            cat.count === 1 ? "lançamento" : "lançamentos"
+          })`,
+        }));
+
+        const { archetype } = spendingProfile;
+        const alertVariant =
+          archetype.alertLevel === "high"
+            ? "expense"
+            : archetype.alertLevel === "watch"
+              ? "warning"
+              : "income";
+        const alertLabel =
+          archetype.alertLevel === "high"
+            ? "Alerta"
+            : archetype.alertLevel === "watch"
+              ? "Atenção"
+              : "Equilibrado";
+        const alertIcon: PixelIconName =
+          archetype.alertLevel === "high"
+            ? "alert"
+            : archetype.alertLevel === "watch"
+              ? "flame"
+              : "shield";
+        const bannerBg =
+          archetype.alertLevel === "high"
+            ? "color-mix(in srgb, var(--fin-expense-color) 12%, var(--fin-surface))"
+            : archetype.alertLevel === "watch"
+              ? "color-mix(in srgb, var(--fin-secondary) 28%, var(--fin-surface))"
+              : "color-mix(in srgb, var(--fin-income-color) 12%, var(--fin-surface))";
+
+        return (
+          <PixelCard key="spending_profile" padding="md" className="space-y-3.5">
+            {/* Header + period pills */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <PixelIcon name="chart" size={17} />
+                  <h2 className="font-pixel-heading text-sm font-bold uppercase truncate">
+                    Controle de Gastos
+                  </h2>
+                </div>
+                <PixelBadge variant="accent" className="shrink-0">
+                  {spendingWindow}M
+                </PixelBadge>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {SPENDING_WINDOW_OPTIONS.map((opt) => {
+                  const isActive = spendingWindow === opt.value;
+                  return (
+                    <button
+                      key={`pill-${opt.value}`}
+                      type="button"
+                      onClick={() => {
+                        playSfx("click");
+                        setSpendingWindow(opt.value);
+                      }}
+                      className="min-h-[36px] px-2 text-xs font-bold cursor-pointer pixel-press text-center truncate"
+                      style={{
+                        backgroundColor: isActive
+                          ? "var(--fin-primary)"
+                          : "var(--fin-surface-alt)",
+                        color: isActive
+                          ? "var(--fin-primary-text)"
+                          : "var(--fin-text)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                        boxShadow: isActive
+                          ? "2px 2px 0px var(--fin-border)"
+                          : "none",
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Perfil de Gasto Automático Banner */}
+            <div
+              className="p-3 space-y-2.5"
+              style={{
+                backgroundColor: bannerBg,
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div
+                    className="w-9 h-9 shrink-0 flex items-center justify-center"
+                    style={{
+                      backgroundColor: "var(--fin-surface)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <PixelIcon name={alertIcon} size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <span
+                      className="block text-[10px] font-bold uppercase tracking-wide"
+                      style={{ color: "var(--fin-text-muted)" }}
+                    >
+                      Perfil de Gasto Automático
+                    </span>
+                    <p className="text-sm font-bold leading-snug break-words">
+                      <span aria-hidden="true" className="mr-1">
+                        {archetype.badge}
+                      </span>
+                      {archetype.title}
+                    </p>
+                  </div>
+                </div>
+                <PixelBadge variant={alertVariant} className="shrink-0">
+                  {alertLabel}
+                </PixelBadge>
+              </div>
+
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                {archetype.summary}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div
+                  className="p-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <span
+                    className="block text-[10px] font-bold uppercase"
+                    style={{ color: "var(--fin-text-muted)" }}
+                  >
+                    Total no período
+                  </span>
+                  <span
+                    className="text-sm font-bold tabular-nums"
+                    style={{ color: "var(--fin-expense-color)" }}
+                  >
+                    {formatBRL(spendingProfile.totalExpenseCents, { hide })}
+                  </span>
+                </div>
+                <div
+                  className="p-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <span
+                    className="block text-[10px] font-bold uppercase"
+                    style={{ color: "var(--fin-text-muted)" }}
+                  >
+                    Média mensal
+                  </span>
+                  <span className="text-sm font-bold tabular-nums">
+                    {formatBRL(spendingProfile.monthlyAverageExpenseCents, {
+                      hide,
+                    })}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* PixelBarChart - Top 6 Categories */}
+            <div
+              className="p-2"
+              style={{
+                backgroundColor: "var(--fin-surface-alt)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <PixelBarChart
+                data={chartData}
+                height={168}
+                valueLabel="Gasto"
+                formatValue={(val) =>
+                  formatBRL(Math.round(val * 100), { hide })
+                }
+                emptyMessage="Nenhuma despesa registrada neste período."
+              />
+            </div>
+
+            {/* Tipos de Gasto Breakdown */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wide">
+                  Tipos de Gasto
+                </span>
+                <span
+                  className="text-[11px] font-semibold tabular-nums"
+                  style={{ color: "var(--fin-text-muted)" }}
+                >
+                  {spendingProfile.transactionCount}{" "}
+                  {spendingProfile.transactionCount === 1
+                    ? "lançamento"
+                    : "lançamentos"}
+                </span>
+              </div>
+
+              {topCategories.length === 0 ? (
+                <p
+                  className="text-xs py-1"
+                  style={{ color: "var(--fin-text-muted)" }}
+                >
+                  Lance ou importe suas despesas para ver o raio-x por categoria.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {topCategories.map((cat) => (
+                    <div
+                      key={cat.categoryId ?? "__uncategorized__"}
+                      className="p-2.5 space-y-1.5"
+                      style={{
+                        backgroundColor: "var(--fin-surface-alt)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-8 h-8 shrink-0 flex items-center justify-center"
+                            style={{
+                              backgroundColor: cat.color,
+                              border: "2px solid var(--fin-border)",
+                              borderRadius: "var(--fin-border-radius)",
+                            }}
+                          >
+                            <PixelIcon
+                              name={cat.icon}
+                              size={15}
+                              color="#FFFFFF"
+                            />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold truncate">
+                              {cat.name}
+                            </p>
+                            <p
+                              className="text-[11px] font-semibold"
+                              style={{ color: "var(--fin-text-muted)" }}
+                            >
+                              {cat.count}{" "}
+                              {cat.count === 1 ? "lançamento" : "lançamentos"}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0 tabular-nums">
+                          <p className="text-xs font-bold">
+                            {formatBRL(cat.totalCents, { hide })}
+                          </p>
+                          <p
+                            className="text-[11px] font-bold"
+                            style={{ color: "var(--fin-text-muted)" }}
+                          >
+                            {cat.percentage}%
+                          </p>
+                        </div>
+                      </div>
+
+                      <div
+                        className="h-2 w-full overflow-hidden"
+                        style={{
+                          backgroundColor: "var(--fin-surface)",
+                          border: "1.5px solid var(--fin-border)",
+                        }}
+                      >
+                        <div
+                          className="h-full"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.max(cat.percentage > 0 ? 4 : 0, cat.percentage)
+                            )}%`,
+                            backgroundColor: cat.color,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 1-tap Auto-Categorizar CTA when uncategorized > 0 */}
+            {spendingProfile.uncategorizedCount > 0 ? (
+              <div
+                className="p-2.5 space-y-2"
+                style={{
+                  backgroundColor:
+                    "color-mix(in srgb, var(--fin-accent) 12%, var(--fin-surface))",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="flex items-center gap-2 text-xs font-bold">
+                  <PixelIcon name="sparkle" size={15} color="var(--fin-accent)" />
+                  <span>
+                    {spendingProfile.uncategorizedCount}{" "}
+                    {spendingProfile.uncategorizedCount === 1
+                      ? "gasto sem categoria"
+                      : "gastos sem categoria"}{" "}
+                    no período
+                  </span>
+                </div>
+                <PixelButton
+                  variant="primary"
+                  size="sm"
+                  icon="sparkle"
+                  fullWidth
+                  loading={autoCategorizing}
+                  onClick={() => void handleAutoCategorize()}
+                >
+                  Auto-Categorizar ({spendingProfile.uncategorizedCount})
+                </PixelButton>
+              </div>
+            ) : null}
+
+            {/* Footer link to full reports */}
+            <div className="pt-0.5 flex justify-end">
+              <Link
+                href="/relatorios"
+                onClick={() => playSfx("click")}
+                className="inline-flex items-center gap-1 text-xs font-bold"
+                style={{ color: "var(--fin-accent)" }}
+              >
+                <span>Ver Relatórios completos</span>
+                <PixelIcon name="chevron-right" size={14} />
               </Link>
             </div>
           </PixelCard>

@@ -16,9 +16,13 @@ import {
   evaluateStreakTransition,
   XP_REWARDS,
 } from "@/lib/domain/gamification";
-import { generateInstallmentPlan } from "@/lib/domain/installments";
-import { getCurrentDateISO, getCurrentMonthKey } from "@/lib/domain/money";
+import {
+  determineFirstBillingMonth,
+  generateInstallmentPlan,
+} from "@/lib/domain/installments";
+import { addMonths, getCurrentDateISO, getCurrentMonthKey } from "@/lib/domain/money";
 import { applyLabelRules } from "@/lib/domain/ofx-csv";
+import { autoCategorizeTransaction } from "@/lib/domain/categorizer";
 import {
   PRESET_THEMES,
   ThemeTokensSchema,
@@ -224,10 +228,16 @@ interface FinanceContextValue {
     }>,
     source?: "open_finance" | "ofx_csv"
   ) => Promise<number>;
+  autoCategorizeExistingTransactions: () => Promise<number>;
   // Cards & Installments
   addCard: (input: AddCardInput) => Promise<void>;
   deleteCard: (cardId: string) => Promise<void>;
   addCardPurchase: (input: AddCardPurchaseInput) => Promise<void>;
+  updateCardPurchaseLabel: (
+    purchaseId: string,
+    userLabel: string,
+    categoryId: string | null
+  ) => Promise<void>;
   deleteCardPurchase: (purchaseId: string) => Promise<void>;
   reconcileInstallment: (installmentId: string, transactionId: string) => Promise<void>;
   markInstallmentPaid: (installmentId: string) => Promise<void>;
@@ -533,7 +543,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         supabase.from("accounts").select("*").eq("user_id", user.id).eq("is_archived", false).order("created_at"),
         supabase.from("categories").select("*").eq("user_id", user.id).order("sort_order"),
         supabase.from("label_rules").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
-        supabase.from("transactions").select("*").eq("user_id", user.id).order("occurred_on", { ascending: false }).limit(500),
+        supabase.from("transactions").select("*").eq("user_id", user.id).order("occurred_on", { ascending: false }).limit(2500),
         supabase.from("cards").select("*").eq("user_id", user.id).eq("is_archived", false).order("created_at"),
         supabase.from("card_purchases").select("*").eq("user_id", user.id).order("purchased_on", { ascending: false }),
         supabase.from("card_installments").select("*").eq("user_id", user.id).order("billing_month"),
@@ -1045,15 +1055,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         if (existingExtIds.has(item.externalId)) continue;
         existingExtIds.add(item.externalId);
         const matched = applyLabelRules(item.description, rulesForMatcher);
+        const auto = matched
+          ? null
+          : autoCategorizeTransaction(item.description, item.type, current.categories);
+        const resolvedLabel =
+          matched?.userLabel ??
+          (auto?.confidence === "high" ? auto.suggestedLabel : null);
+        const resolvedCategoryId = matched?.categoryId ?? auto?.categoryId ?? null;
+
         newTxs.push({
           id: makeId("tx"),
           user_id: current.userId,
           account_id: accountId,
-          category_id: matched?.categoryId ?? null,
+          category_id: resolvedCategoryId,
           external_transaction_id: item.externalId,
           source,
           bank_description: item.description,
-          user_label: matched?.userLabel ?? null,
+          user_label: resolvedLabel,
           amount_cents: Math.abs(Math.round(item.amountCents)),
           type: item.type,
           occurred_on: item.occurredOn,
@@ -1079,11 +1097,25 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       if (!next.isDemo) {
         const supabase = createClient();
-        const { error } = await supabase.from("transactions").insert(newTxs);
-        if (error) {
-          console.error("Erro ao salvar transações importadas:", error.message);
+        const CHUNK_SIZE = 100;
+        let failedChunks = 0;
+        for (let i = 0; i < newTxs.length; i += CHUNK_SIZE) {
+          const chunk = newTxs.slice(i, i + CHUNK_SIZE);
+          const { error } = await supabase.from("transactions").insert(chunk);
+          if (error) {
+            // Fallback row-by-row if a single duplicate external_transaction_id collided
+            for (const row of chunk) {
+              const { error: rowErr } = await supabase.from("transactions").insert(row);
+              if (rowErr && !rowErr.message.toLowerCase().includes("duplicate")) {
+                failedChunks += 1;
+                console.error("Erro ao salvar transação importada:", rowErr.message);
+              }
+            }
+          }
+        }
+        if (failedChunks > 0) {
           pushToast({
-            message: "Importado neste dispositivo, mas houve erro ao salvar na nuvem.",
+            message: "Algumas transações falharam ao salvar na nuvem.",
             variant: "warning",
           });
         }
@@ -1099,6 +1131,113 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       return newTxs.length;
     },
     [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
+  );
+
+  const autoCategorizeExistingTransactions = useCallback(async (): Promise<number> => {
+    const current = stateRef.current;
+    const updates: Array<{ id: string; category_id: string; user_label: string | null }> = [];
+    const rulesForMatcher = current.labelRules.map((r) => ({
+      matchPattern: r.match_pattern,
+      matchType: r.match_type,
+      targetLabel: r.target_label,
+      categoryId: r.category_id,
+      isActive: r.is_active,
+    }));
+
+    for (const tx of current.transactions) {
+      if (tx.category_id) continue;
+      const ruleMatch = applyLabelRules(tx.bank_description || tx.user_label || "", rulesForMatcher);
+      if (ruleMatch?.categoryId) {
+        updates.push({
+          id: tx.id,
+          category_id: ruleMatch.categoryId,
+          user_label: tx.user_label ?? ruleMatch.userLabel,
+        });
+        continue;
+      }
+      const auto = autoCategorizeTransaction(
+        tx.user_label || tx.bank_description,
+        tx.type,
+        current.categories
+      );
+      if (auto.categoryId) {
+        updates.push({
+          id: tx.id,
+          category_id: auto.categoryId,
+          user_label: tx.user_label ?? (auto.confidence === "high" ? auto.suggestedLabel : null),
+        });
+      }
+    }
+
+    if (updates.length === 0) {
+      pushToast({ message: "Todas as transações reconhecíveis já estão categorizadas!", variant: "info" });
+      return 0;
+    }
+
+    const updateById = new Map(updates.map((u) => [u.id, u]));
+    const next = applyState((prev) => {
+      const merged: FinanceState = {
+        ...prev,
+        transactions: prev.transactions.map((t) => {
+          const patch = updateById.get(t.id);
+          return patch
+            ? { ...t, category_id: patch.category_id, user_label: patch.user_label ?? t.user_label }
+            : t;
+        }),
+      };
+      persistDemoIfNeeded(merged);
+      return merged;
+    });
+
+    if (!next.isDemo) {
+      const supabase = createClient();
+      for (const patch of updates) {
+        await supabase
+          .from("transactions")
+          .update({ category_id: patch.category_id, user_label: patch.user_label })
+          .eq("id", patch.id);
+      }
+    }
+
+    await awardXpAndCoins(
+      "auto_categorize",
+      15,
+      10,
+      `${updates.length} transações categorizadas automaticamente!`
+    );
+    return updates.length;
+  }, [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]);
+
+  const updateCardPurchaseLabel = useCallback(
+    async (purchaseId: string, userLabel: string, categoryId: string | null) => {
+      const trimmed = userLabel.trim();
+      if (!trimmed) return;
+
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          cardPurchases: prev.cardPurchases.map((p) =>
+            p.id === purchaseId ? { ...p, user_label: trimmed, category_id: categoryId } : p
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+
+      if (!next.isDemo) {
+        const supabase = createClient();
+        const { error } = await supabase
+          .from("card_purchases")
+          .update({ user_label: trimmed, category_id: categoryId })
+          .eq("id", purchaseId);
+        if (error) {
+          console.error("Erro ao atualizar legenda da compra:", error.message);
+        }
+      }
+
+      await awardXpAndCoins("label_card_purchase", XP_REWARDS.LABEL_TX, 2, "Compra legendada!");
+    },
+    [applyState, awardXpAndCoins, persistDemoIfNeeded]
   );
 
   // Cards & Installments
@@ -1868,6 +2007,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             provider: conn.provider,
             externalItemId: conn.external_item_id,
             institutionName: conn.institution_name,
+            forceRefresh: !options?.silent,
+            monthsBack: 6,
           }),
         });
       } catch {
@@ -1922,7 +2063,22 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           amountCents: number;
           type: "income" | "expense";
           occurredOn: string;
+          isCreditCard?: boolean;
+          installmentNumber?: number | null;
+          totalInstallments?: number | null;
+          pluggyCategory?: string | null;
         }>;
+        diagnostics?: {
+          fromDate?: string;
+          toDate?: string;
+          accountsFound?: number;
+          transactionsFetched?: number;
+          creditCardTransactionsFetched?: number;
+          refreshTriggered?: boolean;
+          itemStatus?: string;
+          lastUpdatedAt?: string | null;
+          txErrors?: string[];
+        };
       };
 
       const nowIso = new Date().toISOString();
@@ -2097,10 +2253,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Reflect the real Open Finance invoice balance on each card as a single
-      // managed "Fatura atual" purchase/installment so used limit and current
-      // invoice data match the bank.
+      // Map INDIVIDUAL Open Finance credit card purchases into card_purchases &
+      // card_installments so every real purchase appears on /cartoes (not just a
+      // lump-sum invoice!). Only fall back to "Fatura atual (Open Finance)" if a
+      // card has balance > 0 and ZERO itemized purchases were returned by the bank.
       const INVOICE_DESC = "__open_finance_invoice__";
+      const OF_TX_NOTE_PREFIX = "of_tx:";
       const currentMonthKey = getCurrentMonthKey();
       let workingPurchases = [...current.cardPurchases];
       let workingInstallments = [...current.cardInstallments];
@@ -2109,18 +2267,128 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const purchaseIdsToDelete = new Set<string>();
       const installmentIdsToDelete = new Set<string>();
 
+      const rulesForCardMatcher = current.labelRules.map((r) => ({
+        matchPattern: r.match_pattern,
+        matchType: r.match_type,
+        targetLabel: r.target_label,
+        categoryId: r.category_id,
+        isActive: r.is_active,
+      }));
+
+      // Track which cards received itemized transactions
+      const itemizedCountByCardId = new Map<string, number>();
+      const existingPurchaseByNote = new Map<string, CardPurchase>();
+      for (const p of workingPurchases) {
+        if (p.notes?.startsWith(OF_TX_NOTE_PREFIX)) {
+          existingPurchaseByNote.set(p.notes, p);
+          itemizedCountByCardId.set(p.card_id, (itemizedCountByCardId.get(p.card_id) ?? 0) + 1);
+        }
+      }
+
+      let newCardPurchasesCount = 0;
+      const cardById = new Map(workingCards.map((c) => [c.id, c]));
+
+      for (const item of data.transactions ?? []) {
+        if (!item.isCreditCard || item.type !== "expense") continue;
+        if (!item.externalAccountId) continue;
+        const cardId = cardIdByExternalAccountId.get(item.externalAccountId);
+        if (!cardId) continue;
+        const cardObj = cardById.get(cardId);
+        if (!cardObj) continue;
+
+        itemizedCountByCardId.set(cardId, (itemizedCountByCardId.get(cardId) ?? 0) + 1);
+
+        const noteKey = `${OF_TX_NOTE_PREFIX}${item.externalId}`;
+        if (existingPurchaseByNote.has(noteKey)) continue;
+
+        const amountCents = Math.max(1, Math.abs(Math.round(item.amountCents)));
+        const ruleMatch = applyLabelRules(item.description, rulesForCardMatcher);
+        const autoMatch = ruleMatch
+          ? null
+          : autoCategorizeTransaction(item.description, "expense", current.categories);
+        const cleanLabel =
+          ruleMatch?.userLabel ??
+          (autoMatch?.confidence === "high" && autoMatch.suggestedLabel
+            ? autoMatch.suggestedLabel
+            : item.description);
+        const resolvedCatId = ruleMatch?.categoryId ?? autoMatch?.categoryId ?? null;
+
+        const instNum =
+          item.installmentNumber && item.installmentNumber >= 1 ? item.installmentNumber : 1;
+        const totalInst =
+          item.totalInstallments && item.totalInstallments >= instNum
+            ? item.totalInstallments
+            : 1;
+        const billingMonth = determineFirstBillingMonth(item.occurredOn, cardObj.closing_day);
+
+        const purchase: CardPurchase = {
+          id: makeId("pur"),
+          user_id: current.userId,
+          card_id: cardId,
+          category_id: resolvedCatId,
+          user_label: cleanLabel,
+          bank_description: item.description,
+          total_amount_cents: amountCents * totalInst,
+          installment_count: totalInst,
+          purchased_on: item.occurredOn,
+          notes: noteKey,
+        };
+        workingPurchases.push(purchase);
+        purchasesToPersist.set(purchase.id, purchase);
+        existingPurchaseByNote.set(noteKey, purchase);
+        newCardPurchasesCount += 1;
+
+        // Create current installment + project remaining future installments forward
+        for (let n = instNum; n <= totalInst; n++) {
+          const offset = n - instNum;
+          const targetMonth = offset === 0 ? billingMonth : addMonths(billingMonth, offset);
+          const inst: CardInstallment = {
+            id: makeId("inst"),
+            user_id: current.userId,
+            card_id: cardId,
+            purchase_id: purchase.id,
+            installment_number: n,
+            total_installments: totalInst,
+            billing_month: targetMonth,
+            amount_cents: amountCents,
+            status: targetMonth < currentMonthKey ? "paid" : "planned",
+            reconciled_transaction_id: null,
+          };
+          workingInstallments.push(inst);
+          installmentsToPersist.set(inst.id, inst);
+        }
+      }
+
+      // Remove stale lump-sum invoice placeholder whenever itemized purchases exist;
+      // otherwise keep it ONLY as a fallback if the bank didn't expose itemized txs.
       for (const c of data.cards ?? []) {
         const cardId = cardIdByExternalAccountId.get(c.externalAccountId);
         if (!cardId) continue;
+        const hasItemized = (itemizedCountByCardId.get(cardId) ?? 0) > 0;
         const balanceCents = Math.max(0, Math.round(c.balanceCents ?? 0));
-        const existingPurchase = workingPurchases.find(
+        const existingPlaceholder = workingPurchases.find(
           (p) => p.card_id === cardId && p.bank_description === INVOICE_DESC
         );
 
-        if (balanceCents > 0) {
-          if (existingPurchase) {
+        if (hasItemized || balanceCents <= 0) {
+          if (existingPlaceholder) {
+            purchaseIdsToDelete.add(existingPlaceholder.id);
+            purchasesToPersist.delete(existingPlaceholder.id);
+            workingPurchases = workingPurchases.filter((p) => p.id !== existingPlaceholder.id);
+            for (const inst of workingInstallments.filter(
+              (i) => i.purchase_id === existingPlaceholder.id
+            )) {
+              installmentIdsToDelete.add(inst.id);
+              installmentsToPersist.delete(inst.id);
+            }
+            workingInstallments = workingInstallments.filter(
+              (i) => i.purchase_id !== existingPlaceholder.id
+            );
+          }
+        } else if (balanceCents > 0) {
+          if (existingPlaceholder) {
             const updatedPurchase: CardPurchase = {
-              ...existingPurchase,
+              ...existingPlaceholder,
               total_amount_cents: balanceCents,
               installment_count: 1,
               purchased_on: `${currentMonthKey}-01`,
@@ -2130,7 +2398,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             );
             purchasesToPersist.set(updatedPurchase.id, updatedPurchase);
             const existingInst = workingInstallments.find(
-              (i) => i.purchase_id === existingPurchase.id
+              (i) => i.purchase_id === existingPlaceholder.id
             );
             if (existingInst) {
               const updatedInst: CardInstallment = {
@@ -2145,21 +2413,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                 i.id === updatedInst.id ? updatedInst : i
               );
               installmentsToPersist.set(updatedInst.id, updatedInst);
-            } else {
-              const inst: CardInstallment = {
-                id: makeId("inst"),
-                user_id: current.userId,
-                card_id: cardId,
-                purchase_id: existingPurchase.id,
-                installment_number: 1,
-                total_installments: 1,
-                billing_month: currentMonthKey,
-                amount_cents: balanceCents,
-                status: "planned",
-                reconciled_transaction_id: null,
-              };
-              workingInstallments.push(inst);
-              installmentsToPersist.set(inst.id, inst);
             }
           } else {
             const purchase: CardPurchase = {
@@ -2191,42 +2444,29 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             purchasesToPersist.set(purchase.id, purchase);
             installmentsToPersist.set(inst.id, inst);
           }
-        } else if (existingPurchase) {
-          purchaseIdsToDelete.add(existingPurchase.id);
-          purchasesToPersist.delete(existingPurchase.id);
-          workingPurchases = workingPurchases.filter((p) => p.id !== existingPurchase.id);
-          for (const inst of workingInstallments.filter(
-            (i) => i.purchase_id === existingPurchase.id
-          )) {
-            installmentIdsToDelete.add(inst.id);
-            installmentsToPersist.delete(inst.id);
-          }
-          workingInstallments = workingInstallments.filter(
-            (i) => i.purchase_id !== existingPurchase.id
-          );
         }
       }
 
-      // Import all transactions at once, mapped to the correct account.
+      // Import all transactions (6 months) into Extrato, auto-categorized!
       const existingExtIds = new Set(
         current.transactions
           .map((t) => t.external_transaction_id)
           .filter((id): id is string => Boolean(id))
       );
-      const rulesForMatcher = current.labelRules.map((r) => ({
-        matchPattern: r.match_pattern,
-        matchType: r.match_type,
-        targetLabel: r.target_label,
-        categoryId: r.category_id,
-        isActive: r.is_active,
-      }));
       const fallbackTxAccountId =
         fallbackAccountId ?? workingAccounts.find((a) => !a.is_archived)?.id ?? null;
       const newTxs: Transaction[] = [];
       for (const item of data.transactions ?? []) {
         if (existingExtIds.has(item.externalId)) continue;
         existingExtIds.add(item.externalId);
-        const matched = applyLabelRules(item.description, rulesForMatcher);
+        const matched = applyLabelRules(item.description, rulesForCardMatcher);
+        const auto = matched
+          ? null
+          : autoCategorizeTransaction(item.description, item.type, current.categories);
+        const resolvedLabel =
+          matched?.userLabel ??
+          (auto?.confidence === "high" ? auto.suggestedLabel : null);
+        const resolvedCategoryId = matched?.categoryId ?? auto?.categoryId ?? null;
         const txAccountId =
           (item.externalAccountId && accountIdByExternalId.get(item.externalAccountId)) ||
           fallbackTxAccountId;
@@ -2234,16 +2474,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           id: makeId("tx"),
           user_id: current.userId,
           account_id: txAccountId,
-          category_id: matched?.categoryId ?? null,
+          category_id: resolvedCategoryId,
           external_transaction_id: item.externalId,
           source: "open_finance",
           bank_description: item.description,
-          user_label: matched?.userLabel ?? null,
+          user_label: resolvedLabel,
           amount_cents: Math.abs(Math.round(item.amountCents)),
           type: item.type,
           occurred_on: item.occurredOn,
-          notes: null,
-          tags: [],
+          notes: item.isCreditCard ? "Compra no cartão de crédito" : null,
+          tags: item.isCreditCard ? ["cartao"] : [],
           receipt_path: null,
           parent_transaction_id: null,
           transfer_pair_id: null,
@@ -2332,8 +2572,19 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (newTxs.length > 0) {
-          const { error } = await supabase.from("transactions").insert(newTxs);
-          if (error) console.error("Erro ao salvar transações sincronizadas:", error.message);
+          const CHUNK_SIZE = 100;
+          for (let i = 0; i < newTxs.length; i += CHUNK_SIZE) {
+            const chunk = newTxs.slice(i, i + CHUNK_SIZE);
+            const { error } = await supabase.from("transactions").insert(chunk);
+            if (error) {
+              for (const row of chunk) {
+                const { error: rowErr } = await supabase.from("transactions").insert(row);
+                if (rowErr && !rowErr.message.toLowerCase().includes("duplicate")) {
+                  console.error("Erro ao salvar transação sincronizada:", rowErr.message);
+                }
+              }
+            }
+          }
         }
         const { error: connError } = await supabase
           .from("bank_connections")
@@ -2348,15 +2599,24 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           variant: "chest",
         });
       }
-      if (newTxs.length > 0) {
+      if (newTxs.length > 0 || newCardPurchasesCount > 0) {
+        const cardNote =
+          newCardPurchasesCount > 0 ? ` (${newCardPurchasesCount} compras no cartão)` : "";
         await awardXpAndCoins(
           "import_transactions",
           15,
           10,
-          options?.silent ? undefined : `${newTxs.length} transações importadas!`
+          options?.silent
+            ? undefined
+            : `${conn.institution_name}: ${newTxs.length} movimentações${cardNote} sincronizadas!`
         );
       } else if (!options?.silent) {
-        pushToast({ message: `${conn.institution_name} já está atualizado!`, variant: "info" });
+        const refreshMsg = data.diagnostics?.refreshTriggered
+          ? `${conn.institution_name}: atualização solicitada ao banco! Toque novamente em 30s se acabou de fazer um gasto.`
+          : data.diagnostics?.txErrors?.length
+            ? `${conn.institution_name}: banco sem retorno de extrato (${data.diagnostics.txErrors[0]}).`
+            : `${conn.institution_name} já está atualizado!`;
+        pushToast({ message: refreshMsg, variant: "info" });
       }
       return newTxs.length;
     },
@@ -2644,9 +2904,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       createLabelRule,
       deleteLabelRule,
       importBankTransactions,
+      autoCategorizeExistingTransactions,
       addCard,
       deleteCard,
       addCardPurchase,
+      updateCardPurchaseLabel,
       deleteCardPurchase,
       reconcileInstallment,
       markInstallmentPaid,
@@ -2695,9 +2957,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       createLabelRule,
       deleteLabelRule,
       importBankTransactions,
+      autoCategorizeExistingTransactions,
       addCard,
       deleteCard,
       addCardPurchase,
+      updateCardPurchaseLabel,
       deleteCardPurchase,
       reconcileInstallment,
       markInstallmentPaid,

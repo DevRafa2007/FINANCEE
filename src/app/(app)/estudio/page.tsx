@@ -152,6 +152,7 @@ const BG_PATTERNS: ReadonlyArray<{
 
 const WIDGET_META: Record<WidgetKey, { label: string; description: string; icon: PixelIconName }> = {
   treasury: { label: "Tesouro Total", description: "Saldo consolidado das contas", icon: "chest" },
+  spending_profile: { label: "Raio-X de Gastos", description: "Perfil de gasto por categoria (1m, 3m e 6m)", icon: "chart" },
   hp_month: { label: "HP do Mês", description: "Quanto ainda pode gastar livre", icon: "heart" },
   streak: { label: "Foguinho Ativo", description: "Sua ofensiva mensal e escudo", icon: "flame" },
   separate_month: { label: "Separar no Mês", description: "Compromissos fixos e reservas", icon: "calendar" },
@@ -163,6 +164,7 @@ const WIDGET_META: Record<WidgetKey, { label: string; description: string; icon:
 
 const ALL_WIDGET_KEYS: readonly WidgetKey[] = [
   "treasury",
+  "spending_profile",
   "hp_month",
   "streak",
   "separate_month",

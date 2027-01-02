@@ -363,9 +363,11 @@ export default function CartoesPage() {
     addCard,
     deleteCard,
     addCardPurchase,
+    updateCardPurchaseLabel,
     deleteCardPurchase,
     reconcileInstallment,
     markInstallmentPaid,
+    syncAllBankConnections,
     pushToast,
   } = useFinance();
   const state = useMemo(
@@ -393,6 +395,11 @@ export default function CartoesPage() {
   const [newPurchaseModalOpen, setNewPurchaseModalOpen] = useState(false);
   const [simulatorModalOpen, setSimulatorModalOpen] = useState(false);
   const [purchasePrefill, setPurchasePrefill] = useState<SimulatorPrefill | null>(null);
+  const [editingPurchase, setEditingPurchase] = useState<CardPurchase | null>(null);
+  const [editPurchaseLabel, setEditPurchaseLabel] = useState("");
+  const [editPurchaseCategoryId, setEditPurchaseCategoryId] = useState("");
+  const [savingPurchaseEdit, setSavingPurchaseEdit] = useState(false);
+  const [syncingCards, setSyncingCards] = useState(false);
 
   // Safe selected card resolution (falls back to "all" if deleted)
   const effectiveSelectedCardId = useMemo(() => {
@@ -765,6 +772,41 @@ export default function CartoesPage() {
   async function handleDeletePurchase(purchaseId: string) {
     await deleteCardPurchase(purchaseId);
     setConfirmDeletePurchaseId(null);
+  }
+
+  function openEditPurchaseModal(purchase: CardPurchase) {
+    playSfx("click");
+    setEditingPurchase(purchase);
+    setEditPurchaseLabel(purchase.user_label);
+    setEditPurchaseCategoryId(purchase.category_id ?? "");
+  }
+
+  async function handleSavePurchaseEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingPurchase) return;
+    const cleanLabel = editPurchaseLabel.trim();
+    if (!cleanLabel) return;
+
+    setSavingPurchaseEdit(true);
+    try {
+      await updateCardPurchaseLabel(
+        editingPurchase.id,
+        cleanLabel,
+        editPurchaseCategoryId || null
+      );
+      setEditingPurchase(null);
+    } finally {
+      setSavingPurchaseEdit(false);
+    }
+  }
+
+  async function handleSyncCardPurchases() {
+    setSyncingCards(true);
+    try {
+      await syncAllBankConnections();
+    } finally {
+      setSyncingCards(false);
+    }
   }
 
   async function handleDeleteCard(cardId: string) {
@@ -1603,6 +1645,17 @@ export default function CartoesPage() {
               const isExpanded = Boolean(expandedPurchases[purchase.id]);
               const isConfirmingDelete = confirmDeletePurchaseId === purchase.id;
               const progressCount = item.paidCount + item.reconciledCount;
+              const isOpenFinanceItemized = Boolean(
+                purchase.notes?.startsWith("of_tx:")
+              );
+              const isLumpSumPlaceholder =
+                purchase.bank_description === "__open_finance_invoice__";
+              const rawBankDesc = purchase.bank_description?.trim() ?? "";
+              const showRawBankDescription =
+                Boolean(rawBankDesc) &&
+                !isLumpSumPlaceholder &&
+                rawBankDesc.toLowerCase() !==
+                  purchase.user_label.trim().toLowerCase();
 
               return (
                 <PixelCard key={purchase.id} padding="md" className="space-y-3">
@@ -1625,6 +1678,15 @@ export default function CartoesPage() {
                         <h3 className="text-sm sm:text-base font-bold leading-snug break-words">
                           {purchase.user_label}
                         </h3>
+                        {showRawBankDescription && (
+                          <p
+                            className="text-[11px] font-medium truncate"
+                            style={{ color: "var(--fin-text-muted)" }}
+                            title={rawBankDesc}
+                          >
+                            {rawBankDesc}
+                          </p>
+                        )}
                         <div className="flex flex-wrap items-center gap-1.5">
                           {card && (
                             <span
@@ -1638,6 +1700,11 @@ export default function CartoesPage() {
                               <PixelIcon name={card.sprite || "card"} size={10} />
                               <span>{card.name}</span>
                             </span>
+                          )}
+                          {isOpenFinanceItemized && (
+                            <PixelBadge variant="accent" icon="bank">
+                              Open Finance
+                            </PixelBadge>
                           )}
                           {category && (
                             <PixelBadge variant="muted">{category.name}</PixelBadge>
@@ -1665,6 +1732,32 @@ export default function CartoesPage() {
                       </p>
                     </div>
                   </div>
+
+                  {isLumpSumPlaceholder && (
+                    <div
+                      className="p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      style={{
+                        backgroundColor: "var(--fin-surface-alt)",
+                        border: "2px dashed var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+                        Mostrando apenas o valor consolidado da fatura atual. Sincronize para puxar
+                        as compras individuais do cartão via Open Finance.
+                      </p>
+                      <PixelButton
+                        variant="primary"
+                        size="sm"
+                        icon="refresh"
+                        loading={syncingCards}
+                        onClick={() => void handleSyncCardPurchases()}
+                        className="shrink-0"
+                      >
+                        Sincronizar compras do cartão
+                      </PixelButton>
+                    </div>
+                  )}
 
                   {/* Progress Bar */}
                   <div className="space-y-1.5">
@@ -1703,16 +1796,27 @@ export default function CartoesPage() {
 
                   {/* Actions Row */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <PixelButton
-                      variant="secondary"
-                      size="sm"
-                      icon={isExpanded ? "chevron-left" : "chevron-right"}
-                      onClick={() => togglePurchaseExpand(purchase.id)}
-                    >
-                      {isExpanded
-                        ? "Ocultar cronograma"
-                        : `Ver ${installments.length} ${installments.length === 1 ? "parcela" : "parcelas"}`}
-                    </PixelButton>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <PixelButton
+                        variant="secondary"
+                        size="sm"
+                        icon={isExpanded ? "chevron-left" : "chevron-right"}
+                        onClick={() => togglePurchaseExpand(purchase.id)}
+                      >
+                        {isExpanded
+                          ? "Ocultar cronograma"
+                          : `Ver ${installments.length} ${installments.length === 1 ? "parcela" : "parcelas"}`}
+                      </PixelButton>
+                      <PixelButton
+                        variant="secondary"
+                        size="sm"
+                        icon="edit"
+                        aria-label={`Editar legenda e categoria de ${purchase.user_label}`}
+                        onClick={() => openEditPurchaseModal(purchase)}
+                      >
+                        Editar
+                      </PixelButton>
+                    </div>
 
                     {isConfirmingDelete ? (
                       <div className="flex items-center gap-1.5">
@@ -1753,7 +1857,7 @@ export default function CartoesPage() {
                         borderTop: "2px dashed var(--fin-border)",
                       }}
                     >
-                      {purchase.notes && (
+                      {purchase.notes && !purchase.notes.startsWith("of_tx:") && (
                         <p className="text-xs italic mb-2" style={{ color: "var(--fin-text-muted)" }}>
                           Obs.: {purchase.notes}
                         </p>
@@ -1839,6 +1943,90 @@ export default function CartoesPage() {
           setNewCardModalOpen(false);
         }}
       />
+
+      {/* Modal: Editar Legenda & Categoria da Compra */}
+      <PixelModal
+        open={Boolean(editingPurchase)}
+        onClose={() => setEditingPurchase(null)}
+        title="Editar Legenda & Categoria"
+        subtitle={
+          editingPurchase
+            ? `Compra em ${formatDateBR(editingPurchase.purchased_on)} • ${formatBRL(
+                editingPurchase.total_amount_cents,
+                { hide: privacyMode }
+              )}`
+            : undefined
+        }
+        icon="edit"
+      >
+        {editingPurchase && (
+          <form onSubmit={(e) => void handleSavePurchaseEdit(e)} className="space-y-4">
+            {editingPurchase.bank_description &&
+              editingPurchase.bank_description !== "__open_finance_invoice__" && (
+                <div
+                  className="p-2.5"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <span
+                    className="block text-[10px] font-bold uppercase"
+                    style={{ color: "var(--fin-text-muted)" }}
+                  >
+                    Descrição original do banco
+                  </span>
+                  <p className="text-xs font-bold break-words mt-0.5">
+                    {editingPurchase.bank_description}
+                  </p>
+                </div>
+              )}
+
+            <PixelInput
+              label="Legenda da compra"
+              icon="edit"
+              placeholder="Ex.: Presente aniversário"
+              value={editPurchaseLabel}
+              onChange={(e) => setEditPurchaseLabel(e.target.value)}
+              required
+            />
+
+            <PixelSelect
+              label="Categoria"
+              value={editPurchaseCategoryId}
+              onChange={(e) => setEditPurchaseCategoryId(e.target.value)}
+              options={[
+                { value: "", label: "Sem categoria" },
+                ...state.categories.map((cat) => ({
+                  value: cat.id,
+                  label: cat.name,
+                })),
+              ]}
+            />
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <PixelButton
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setEditingPurchase(null)}
+              >
+                Cancelar
+              </PixelButton>
+              <PixelButton
+                type="submit"
+                variant="primary"
+                size="sm"
+                icon="check"
+                loading={savingPurchaseEdit}
+              >
+                Salvar alterações
+              </PixelButton>
+            </div>
+          </form>
+        )}
+      </PixelModal>
 
       {/* Modal 2: + Lançar Compra Parcelada */}
       <NewPurchaseModal

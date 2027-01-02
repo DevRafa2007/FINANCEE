@@ -620,7 +620,7 @@ export default function BancosPage() {
 
       {/* Bancos Conectados */}
       <PixelCard padding="md" className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <PixelIcon name="refresh" size={18} />
             <h2 className="font-pixel-heading text-base font-bold">
@@ -628,7 +628,7 @@ export default function BancosPage() {
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2 justify-end">
-            {state.bankConnections.length > 1 && (
+            {state.bankConnections.length > 0 && (
               <PixelButton
                 size="sm"
                 variant="secondary"
@@ -636,7 +636,7 @@ export default function BancosPage() {
                 loading={syncingAll}
                 onClick={() => void handleSyncAllBanks()}
               >
-                Sincronizar Todos
+                Sincronizar Todos (6 meses)
               </PixelButton>
             )}
             <PixelButton
@@ -649,6 +649,10 @@ export default function BancosPage() {
             </PixelButton>
           </div>
         </div>
+
+        <p className="text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+          Ao sincronizar, o FINANCEE solicita atualização imediata ao banco e puxa até 6 meses de extrato + compras individuais dos cartões. Compras feitas há poucos minutos podem levar alguns instantes para o banco liberar no Open Finance.
+        </p>
 
         {state.bankConnections.length === 0 ? (
           <div

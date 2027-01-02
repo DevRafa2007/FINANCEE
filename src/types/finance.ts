@@ -6,6 +6,7 @@ export type Priority = "high" | "medium" | "low";
 
 export type WidgetKey =
   | "treasury"
+  | "spending_profile"
   | "hp_month"
   | "streak"
   | "separate_month"

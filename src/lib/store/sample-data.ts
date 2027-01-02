@@ -70,6 +70,7 @@ export function buildDemoFinanceState(userId = "demo-user", email: string | null
       user_id: userId,
       widgets: [
         "treasury",
+        "spending_profile",
         "hp_month",
         "streak",
         "separate_month",
@@ -574,6 +575,7 @@ export function buildEmptyUserState(userId: string, email: string | null, displa
       user_id: userId,
       widgets: [
         "treasury",
+        "spending_profile",
         "hp_month",
         "streak",
         "separate_month",

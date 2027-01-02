@@ -127,6 +127,8 @@ export default function ExtratoPage() {
     deleteTransaction,
     createLabelRule,
     deleteLabelRule,
+    autoCategorizeExistingTransactions,
+    syncAllBankConnections,
     pushToast,
   } = useFinance();
   const state = useMemo(
@@ -182,6 +184,10 @@ export default function ExtratoPage() {
   const [stackInitialTotal, setStackInitialTotal] = useState(0);
   const [stackLabeledSession, setStackLabeledSession] = useState(0);
 
+  // Auto-categorize & Open Finance sync states
+  const [autoCategorizing, setAutoCategorizing] = useState(false);
+  const [syncingBanks, setSyncingBanks] = useState(false);
+
   // New Rule form state
   const [rulePattern, setRulePattern] = useState("");
   const [ruleMatchType, setRuleMatchType] = useState<
@@ -232,6 +238,29 @@ export default function ExtratoPage() {
     () => state.transactions.filter((tx) => !tx.is_labeled),
     [state.transactions]
   );
+
+  const uncategorizedCount = useMemo(
+    () => state.transactions.filter((tx) => tx.category_id === null).length,
+    [state.transactions]
+  );
+
+  async function handleAutoCategorize() {
+    setAutoCategorizing(true);
+    try {
+      await autoCategorizeExistingTransactions();
+    } finally {
+      setAutoCategorizing(false);
+    }
+  }
+
+  async function handleSyncAllBanks() {
+    setSyncingBanks(true);
+    try {
+      await syncAllBankConnections();
+    } finally {
+      setSyncingBanks(false);
+    }
+  }
 
   // Filtered transactions
   const filteredTransactions = useMemo(() => {
@@ -703,6 +732,19 @@ export default function ExtratoPage() {
           >
             + Novo
           </PixelButton>
+          {uncategorizedCount > 0 && (
+            <PixelButton
+              variant="secondary"
+              size="sm"
+              icon="tag"
+              fullWidth
+              loading={autoCategorizing}
+              onClick={() => void handleAutoCategorize()}
+              className="col-span-2 sm:col-span-4"
+            >
+              Auto-Categorizar ({uncategorizedCount})
+            </PixelButton>
+          )}
         </div>
       </div>
 
@@ -795,39 +837,70 @@ export default function ExtratoPage() {
 
       {/* Unified Transaction List Grouped by Date */}
       {groupedByDate.length === 0 ? (
-        <PixelCard variant="alt" padding="lg" className="text-center space-y-3">
-          <div className="flex justify-center">
-            <PixelIcon name="receipt" size={28} />
-          </div>
-          <div className="space-y-1">
-            <p className="font-bold text-sm">Nenhuma movimentação encontrada</p>
-            <p
-              className="text-xs"
-              style={{ color: "var(--fin-text-muted)" }}
-            >
-              Ajuste os filtros acima ou faça um novo lançamento para preencher
-              seu diário financeiro.
-            </p>
-          </div>
-          {(search ||
-            activeChip !== "all" ||
-            selectedAccountId !== "all" ||
-            selectedCategoryId !== "all") && (
-            <PixelButton
-              size="sm"
-              variant="secondary"
-              icon="refresh"
-              onClick={() => {
-                setSearch("");
-                setActiveChip("all");
-                setSelectedAccountId("all");
-                setSelectedCategoryId("all");
-              }}
-            >
-              Limpar filtros
-            </PixelButton>
-          )}
-        </PixelCard>
+        state.transactions.length === 0 && state.bankConnections.length > 0 ? (
+          <PixelCard variant="alt" padding="lg" className="text-center space-y-3">
+            <div className="flex justify-center">
+              <PixelIcon name="bank" size={28} />
+            </div>
+            <div className="space-y-1">
+              <p className="font-bold text-sm">
+                Seu banco está conectado, mas o extrato ainda não foi puxado
+              </p>
+              <p
+                className="text-xs"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                Toque abaixo para solicitar atualização imediata ao banco e
+                importar até 6 meses de movimentações automaticamente.
+              </p>
+            </div>
+            <div className="flex justify-center">
+              <PixelButton
+                size="sm"
+                variant="primary"
+                icon="refresh"
+                loading={syncingBanks}
+                onClick={() => void handleSyncAllBanks()}
+              >
+                Puxar Extrato (6 meses)
+              </PixelButton>
+            </div>
+          </PixelCard>
+        ) : (
+          <PixelCard variant="alt" padding="lg" className="text-center space-y-3">
+            <div className="flex justify-center">
+              <PixelIcon name="receipt" size={28} />
+            </div>
+            <div className="space-y-1">
+              <p className="font-bold text-sm">Nenhuma movimentação encontrada</p>
+              <p
+                className="text-xs"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                Ajuste os filtros acima ou faça um novo lançamento para preencher
+                seu diário financeiro.
+              </p>
+            </div>
+            {(search ||
+              activeChip !== "all" ||
+              selectedAccountId !== "all" ||
+              selectedCategoryId !== "all") && (
+              <PixelButton
+                size="sm"
+                variant="secondary"
+                icon="refresh"
+                onClick={() => {
+                  setSearch("");
+                  setActiveChip("all");
+                  setSelectedAccountId("all");
+                  setSelectedCategoryId("all");
+                }}
+              >
+                Limpar filtros
+              </PixelButton>
+            )}
+          </PixelCard>
+        )
       ) : (
         <div className="space-y-4">
           {groupedByDate.map(({ date, items, subtotalCents }) => (
