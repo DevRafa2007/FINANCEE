@@ -109,6 +109,7 @@ function getProviderLabel(provider: BankConnection["provider"]): string {
 export default function BancosPage() {
   const {
     state,
+    lastSyncDiagnostics,
     addBankConnection,
     syncBankConnection,
     syncAllBankConnections,
@@ -681,6 +682,7 @@ export default function BancosPage() {
             {state.bankConnections.map((conn) => {
               const statusInfo = getConnectionStatusBadge(conn.status);
               const isSyncing = Boolean(syncingIds[conn.id]);
+              const diag = lastSyncDiagnostics[conn.id];
               return (
                 <div
                   key={conn.id}
@@ -708,6 +710,59 @@ export default function BancosPage() {
                       </div>
                     </div>
                   </div>
+
+                  {diag ? (
+                    <div
+                      className="p-2.5 text-[11px] space-y-1"
+                      style={{
+                        backgroundColor: "var(--fin-surface)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <div className="font-bold flex items-center justify-between gap-2 flex-wrap">
+                        <span>Diagnóstico Pluggy</span>
+                        <span>
+                          Status: {diag.itemStatus ?? "?"} ({diag.executionStatus ?? "?"})
+                        </span>
+                      </div>
+                      <div style={{ color: "var(--fin-text-muted)" }}>
+                        Contas: <strong>{diag.accountsFound ?? 0}</strong> • Transações retornadas:{" "}
+                        <strong>{diag.transactionsFetched ?? 0}</strong> (Cartão:{" "}
+                        <strong>{diag.creditCardTransactionsFetched ?? 0}</strong>)
+                      </div>
+                      {diag.products && diag.products.length > 0 ? (
+                        <div style={{ color: "var(--fin-text-muted)" }}>
+                          Permissões ativas: {diag.products.join(", ")}
+                        </div>
+                      ) : null}
+                      {diag.perAccount && diag.perAccount.length > 0 ? (
+                        <div className="space-y-0.5 pt-1">
+                          {diag.perAccount.map((pa, idx) => (
+                            <div
+                              key={`${pa.accountName}-${idx}`}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span className="truncate">
+                                {pa.accountName} ({pa.accountType})
+                              </span>
+                              <span className="shrink-0 font-mono">
+                                {pa.txCount} txs [{pa.endpointUsed}]
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                      {diag.txErrors && diag.txErrors.length > 0 ? (
+                        <div
+                          className="font-bold pt-1"
+                          style={{ color: "var(--fin-expense-color)" }}
+                        >
+                          Erro Pluggy: {diag.txErrors[0]}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
 
                   {conn.error_message ? (
                     <p

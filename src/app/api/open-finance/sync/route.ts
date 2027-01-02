@@ -48,6 +48,8 @@ interface PluggyItemResponse {
   status?: string;
   executionStatus?: string;
   lastUpdatedAt?: string | null;
+  products?: string[];
+  statusDetail?: Record<string, unknown> | null;
 }
 
 interface PluggyAccount {
@@ -97,6 +99,14 @@ interface PluggyTransaction {
   } | null;
 }
 
+export interface PerAccountDiagnostic {
+  accountName: string;
+  accountType: string;
+  endpointUsed: string;
+  txCount: number;
+  error: string | null;
+}
+
 function extractDayFromIso(iso: string | null | undefined, fallback: number): number {
   if (!iso) return fallback;
   const match = /^\d{4}-\d{2}-(\d{2})/.exec(iso);
@@ -116,6 +126,196 @@ function getDateMonthsAgoISO(monthsBack: number): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizePluggyTransactions(
+  results: PluggyTransaction[],
+  accountId: string,
+  isCreditAcc: boolean,
+  fallbackDate: string
+): NormalizedTransaction[] {
+  const out: NormalizedTransaction[] = [];
+  for (const t of results) {
+    if (!t || !t.id) continue;
+    const baseDesc = (t.description || t.descriptionRaw || "Movimentação bancária").trim();
+    const instNum = t.creditCardMetadata?.installmentNumber ?? null;
+    const instTotal = t.creditCardMetadata?.totalInstallments ?? null;
+    const hasInstallmentSuffix =
+      instNum &&
+      instTotal &&
+      instTotal > 1 &&
+      !/\d+\s*\/\s*\d+/.test(baseDesc);
+    const finalDesc = hasInstallmentSuffix
+      ? `${baseDesc} PARC ${instNum}/${instTotal}`
+      : baseDesc;
+
+    const isExpense = isCreditAcc
+      ? t.amount > 0 && t.type !== "CREDIT"
+      : t.type === "DEBIT" || t.amount < 0;
+
+    out.push({
+      externalId: t.id,
+      externalAccountId: accountId,
+      description: finalDesc,
+      amountCents: Math.round(Math.abs(t.amount) * 100),
+      type: isExpense ? "expense" : "income",
+      occurredOn: (t.date || fallbackDate).slice(0, 10),
+      isCreditCard: isCreditAcc,
+      installmentNumber: instNum,
+      totalInstallments: instTotal,
+      pluggyCategory: t.category ?? null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Fetches up to 6 months of transactions for a single Pluggy account using a
+ * resilient 3-step cascade:
+ * 1) Modern GET /v2/transactions with dateFrom/dateTo + cursor pagination (`next`)
+ * 2) Legacy GET /transactions with from/to + page pagination
+ * 3) Bare GET /transactions?accountId=... with zero date/size filters
+ */
+async function fetchPluggyAccountTransactions(params: {
+  apiKey: string;
+  accountId: string;
+  accountName: string;
+  accountType: string;
+  isCreditAcc: boolean;
+  fromDate: string;
+  toDate: string;
+}): Promise<{ transactions: NormalizedTransaction[]; diagnostic: PerAccountDiagnostic }> {
+  const { apiKey, accountId, accountName, accountType, isCreditAcc, fromDate, toDate } = params;
+  const errors: string[] = [];
+
+  // Attempt 1: Pluggy v2 cursor-based endpoint (dateFrom / dateTo)
+  try {
+    const collected: PluggyTransaction[] = [];
+    let nextUrl: string | null =
+      `https://api.pluggy.ai/v2/transactions?accountId=${encodeURIComponent(
+        accountId
+      )}&dateFrom=${encodeURIComponent(fromDate)}&dateTo=${encodeURIComponent(toDate)}`;
+    let v2Succeeded = false;
+
+    for (let page = 1; page <= 6 && nextUrl; page++) {
+      const res = await fetch(nextUrl, { headers: { "X-API-KEY": apiKey } });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        errors.push(`v2: HTTP ${res.status} ${body.slice(0, 100)}`);
+        v2Succeeded = false;
+        break;
+      }
+      v2Succeeded = true;
+      const json = (await res.json()) as {
+        results?: PluggyTransaction[];
+        next?: string | null;
+      };
+      const results = json.results ?? [];
+      collected.push(...results);
+      if (json.next) {
+        nextUrl = json.next.startsWith("http")
+          ? json.next
+          : `https://api.pluggy.ai${json.next.startsWith("/") ? "" : "/"}${json.next}`;
+      } else {
+        nextUrl = null;
+      }
+    }
+
+    if (v2Succeeded && collected.length > 0) {
+      return {
+        transactions: normalizePluggyTransactions(collected, accountId, isCreditAcc, toDate),
+        diagnostic: {
+          accountName,
+          accountType,
+          endpointUsed: "v2/transactions (dateFrom/dateTo)",
+          txCount: collected.length,
+          error: null,
+        },
+      };
+    }
+  } catch (err) {
+    errors.push(`v2: ${err instanceof Error ? err.message : "erro de rede"}`);
+  }
+
+  // Attempt 2: Pluggy v1 endpoint with from/to + pageSize=100
+  try {
+    const collected: PluggyTransaction[] = [];
+    let v1Succeeded = false;
+    for (let page = 1; page <= 12; page++) {
+      const url = `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(
+        accountId
+      )}&from=${encodeURIComponent(fromDate)}&to=${encodeURIComponent(
+        toDate
+      )}&pageSize=100&page=${page}`;
+      const res = await fetch(url, { headers: { "X-API-KEY": apiKey } });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        errors.push(`v1: HTTP ${res.status} ${body.slice(0, 100)}`);
+        v1Succeeded = false;
+        break;
+      }
+      v1Succeeded = true;
+      const json = (await res.json()) as {
+        results?: PluggyTransaction[];
+        totalPages?: number;
+      };
+      const results = json.results ?? [];
+      collected.push(...results);
+      const totalPages = json.totalPages ?? page;
+      if (results.length < 100 || page >= totalPages) break;
+    }
+
+    if (v1Succeeded && collected.length > 0) {
+      return {
+        transactions: normalizePluggyTransactions(collected, accountId, isCreditAcc, toDate),
+        diagnostic: {
+          accountName,
+          accountType,
+          endpointUsed: "v1/transactions (from/to)",
+          txCount: collected.length,
+          error: null,
+        },
+      };
+    }
+  } catch (err) {
+    errors.push(`v1: ${err instanceof Error ? err.message : "erro de rede"}`);
+  }
+
+  // Attempt 3: Bare v1/transactions?accountId=... with NO date filters at all
+  // (catches clock skew or strict query param issues!)
+  try {
+    const url = `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(accountId)}`;
+    const res = await fetch(url, { headers: { "X-API-KEY": apiKey } });
+    if (res.ok) {
+      const json = (await res.json()) as { results?: PluggyTransaction[] };
+      const results = json.results ?? [];
+      return {
+        transactions: normalizePluggyTransactions(results, accountId, isCreditAcc, toDate),
+        diagnostic: {
+          accountName,
+          accountType,
+          endpointUsed: "v1/transactions (sem filtro de data)",
+          txCount: results.length,
+          error: results.length === 0 && errors.length > 0 ? errors.join(" | ") : null,
+        },
+      };
+    }
+    const body = await res.text().catch(() => "");
+    errors.push(`bare: HTTP ${res.status} ${body.slice(0, 120)}`);
+  } catch (err) {
+    errors.push(`bare: ${err instanceof Error ? err.message : "erro de rede"}`);
+  }
+
+  return {
+    transactions: [],
+    diagnostic: {
+      accountName,
+      accountType,
+      endpointUsed: "nenhum (falhou)",
+      txCount: 0,
+      error: errors.join(" | ") || "Nenhuma transação retornada pela Pluggy.",
+    },
+  };
 }
 
 function buildSandboxTransactions(institutionName: string): NormalizedTransaction[] {
@@ -176,9 +376,18 @@ export async function POST(request: Request) {
         transactions: buildSandboxTransactions(institutionName),
         diagnostics: {
           fromDate: getDateMonthsAgoISO(monthsBack),
+          toDate: getCurrentDateISO(),
+          accountsFound: 1,
+          transactionsFetched: 3,
+          creditCardTransactionsFetched: 0,
           refreshTriggered: false,
           itemStatus: "UPDATED",
+          executionStatus: "SUCCESS",
+          products: ["ACCOUNTS", "TRANSACTIONS"],
+          statusDetail: null,
           lastUpdatedAt: new Date().toISOString(),
+          perAccount: [],
+          txErrors: [],
         },
       });
     }
@@ -263,10 +472,12 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "API key da Pluggy ausente." }, { status: 502 });
     }
 
-    // Step 1: Check item status & trigger fresh bank sync via PATCH /items/{id}
-    // so new purchases don't wait 24h for Pluggy's automatic background refresh.
+    // Step 1: Read item metadata (products, statusDetail, status) & trigger PATCH refresh
     let itemStatus = "UNKNOWN";
+    let executionStatus = "UNKNOWN";
     let lastUpdatedAt: string | null = null;
+    let itemProducts: string[] = [];
+    let statusDetail: Record<string, unknown> | null = null;
     let refreshTriggered = false;
 
     try {
@@ -277,7 +488,10 @@ export async function POST(request: Request) {
       if (itemRes.ok) {
         const itemData = (await itemRes.json()) as PluggyItemResponse;
         itemStatus = itemData.status ?? "UNKNOWN";
+        executionStatus = itemData.executionStatus ?? "UNKNOWN";
         lastUpdatedAt = itemData.lastUpdatedAt ?? null;
+        itemProducts = Array.isArray(itemData.products) ? itemData.products : [];
+        statusDetail = itemData.statusDetail ?? null;
 
         const lastMs = lastUpdatedAt ? Date.parse(lastUpdatedAt) : 0;
         const staleMinutes = lastMs ? (Date.now() - lastMs) / 60000 : 999;
@@ -296,7 +510,6 @@ export async function POST(request: Request) {
           );
           if (patchRes.ok) {
             refreshTriggered = true;
-            // Poll briefly (up to ~6s) so fast Open Finance connectors finish before we read
             for (let waitStep = 0; waitStep < 3; waitStep++) {
               await sleep(2000);
               const pollRes = await fetch(
@@ -306,7 +519,9 @@ export async function POST(request: Request) {
               if (pollRes.ok) {
                 const polled = (await pollRes.json()) as PluggyItemResponse;
                 itemStatus = polled.status ?? itemStatus;
+                executionStatus = polled.executionStatus ?? executionStatus;
                 lastUpdatedAt = polled.lastUpdatedAt ?? lastUpdatedAt;
+                statusDetail = polled.statusDetail ?? statusDetail;
                 if (itemStatus === "UPDATED" || itemStatus === "LOGIN_ERROR" || itemStatus === "OUTDATED") {
                   break;
                 }
@@ -320,7 +535,7 @@ export async function POST(request: Request) {
         await itemRes.text().catch(() => undefined);
       }
     } catch {
-      // Best-effort refresh; proceed to read available Pluggy data
+      // Best-effort item inspection/refresh
     }
 
     // Step 2: Fetch accounts
@@ -374,6 +589,7 @@ export async function POST(request: Request) {
     const allTxs: NormalizedTransaction[] = [];
     const seenCardKeys = new Set<string>();
     const accountIds = new Set<string>();
+    const perAccount: PerAccountDiagnostic[] = [];
     const txErrors: string[] = [];
 
     for (const acc of rawAccounts) {
@@ -426,60 +642,23 @@ export async function POST(request: Request) {
         });
       }
 
-      // Fetch full 6-month history with pagination (pageSize=500, up to 5 pages = 2500 txs/account)
-      for (let page = 1; page <= 5; page++) {
-        const txUrl = `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(
-          acc.id
-        )}&from=${encodeURIComponent(fromDate)}&to=${encodeURIComponent(
-          toDate
-        )}&pageSize=500&page=${page}`;
-        const txRes = await fetch(txUrl, { headers: { "X-API-KEY": apiKey } });
-        if (!txRes.ok) {
-          const errText = await txRes.text().catch(() => "");
-          txErrors.push(`${acc.name}: HTTP ${txRes.status} ${errText.slice(0, 120)}`);
-          break;
-        }
-        const txData = (await txRes.json()) as {
-          results?: PluggyTransaction[];
-          totalPages?: number;
-        };
-        const results = txData.results ?? [];
-        for (const t of results) {
-          const baseDesc = (t.description || t.descriptionRaw || "Movimentação bancária").trim();
-          const instNum = t.creditCardMetadata?.installmentNumber ?? null;
-          const instTotal = t.creditCardMetadata?.totalInstallments ?? null;
-          const hasInstallmentSuffix =
-            instNum &&
-            instTotal &&
-            instTotal > 1 &&
-            !/\d+\s*\/\s*\d+/.test(baseDesc);
-          const finalDesc = hasInstallmentSuffix
-            ? `${baseDesc} PARC ${instNum}/${instTotal}`
-            : baseDesc;
-
-          const isExpense = isCreditAcc
-            ? t.amount > 0 && t.type !== "CREDIT"
-            : t.type === "DEBIT" || t.amount < 0;
-
-          allTxs.push({
-            externalId: t.id,
-            externalAccountId: acc.id,
-            description: finalDesc,
-            amountCents: Math.round(Math.abs(t.amount) * 100),
-            type: isExpense ? "expense" : "income",
-            occurredOn: (t.date || toDate).slice(0, 10),
-            isCreditCard: isCreditAcc,
-            installmentNumber: instNum,
-            totalInstallments: instTotal,
-            pluggyCategory: t.category ?? null,
-          });
-        }
-        const totalPages = txData.totalPages ?? page;
-        if (results.length < 500 || page >= totalPages) break;
+      // Fetch transactions with v2 -> v1 -> bare cascade
+      const { transactions, diagnostic } = await fetchPluggyAccountTransactions({
+        apiKey,
+        accountId: acc.id,
+        accountName: acc.name || acc.id,
+        accountType: acc.type,
+        isCreditAcc,
+        fromDate,
+        toDate,
+      });
+      allTxs.push(...transactions);
+      perAccount.push(diagnostic);
+      if (diagnostic.error) {
+        txErrors.push(`${diagnostic.accountName}: ${diagnostic.error}`);
       }
     }
 
-    // Extra / digital cards returned only by the credit-cards endpoint
     for (const cc of creditCards) {
       const accId = cc.accountId || cc.account_id || "";
       if (accId && accountIds.has(accId)) continue;
@@ -520,7 +699,11 @@ export async function POST(request: Request) {
         creditCardTransactionsFetched: allTxs.filter((t) => t.isCreditCard).length,
         refreshTriggered,
         itemStatus,
+        executionStatus,
+        products: itemProducts,
+        statusDetail,
         lastUpdatedAt,
+        perAccount,
         txErrors,
       },
     });

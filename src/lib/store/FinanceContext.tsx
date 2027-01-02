@@ -127,6 +127,29 @@ function mergeFinanceStates(server: FinanceState, local: FinanceState): FinanceS
   };
 }
 
+export interface SyncAccountDiagnostic {
+  accountName: string;
+  accountType: string;
+  endpointUsed: string;
+  txCount: number;
+  error: string | null;
+}
+
+export interface SyncDiagnostics {
+  fromDate?: string;
+  toDate?: string;
+  accountsFound?: number;
+  transactionsFetched?: number;
+  creditCardTransactionsFetched?: number;
+  refreshTriggered?: boolean;
+  itemStatus?: string;
+  executionStatus?: string;
+  products?: string[];
+  lastUpdatedAt?: string | null;
+  perAccount?: SyncAccountDiagnostic[];
+  txErrors?: string[];
+}
+
 export interface ToastNotice {
   id: string;
   message: string;
@@ -189,6 +212,7 @@ interface FinanceContextValue {
   loading: boolean;
   bankFilter: string;
   setBankFilter: (bank: string) => void;
+  lastSyncDiagnostics: Record<string, SyncDiagnostics>;
   toasts: ToastNotice[];
   dismissToast: (id: string) => void;
   pushToast: (toast: Omit<ToastNotice, "id">) => void;
@@ -339,6 +363,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   // multi-bank syncs never operate on stale data.
   const stateRef = useRef<FinanceState>(state);
   stateRef.current = state;
+  const [lastSyncDiagnostics, setLastSyncDiagnostics] = useState<Record<string, SyncDiagnostics>>({});
   const applyState = useCallback(
     (updater: (prev: FinanceState) => FinanceState): FinanceState => {
       const next = updater(stateRef.current);
@@ -1994,7 +2019,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const syncBankConnection = useCallback(
-    async (connectionId: string, options?: { silent?: boolean }): Promise<number> => {
+    async (
+      connectionId: string,
+      options?: { silent?: boolean; forceRefresh?: boolean }
+    ): Promise<number> => {
       const conn = stateRef.current.bankConnections.find((c) => c.id === connectionId);
       if (!conn) return 0;
 
@@ -2007,7 +2035,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             provider: conn.provider,
             externalItemId: conn.external_item_id,
             institutionName: conn.institution_name,
-            forceRefresh: !options?.silent,
+            forceRefresh: options?.forceRefresh ?? !options?.silent,
             monthsBack: 6,
           }),
         });
@@ -2068,18 +2096,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           totalInstallments?: number | null;
           pluggyCategory?: string | null;
         }>;
-        diagnostics?: {
-          fromDate?: string;
-          toDate?: string;
-          accountsFound?: number;
-          transactionsFetched?: number;
-          creditCardTransactionsFetched?: number;
-          refreshTriggered?: boolean;
-          itemStatus?: string;
-          lastUpdatedAt?: string | null;
-          txErrors?: string[];
-        };
+        diagnostics?: SyncDiagnostics;
       };
+
+      if (data.diagnostics) {
+        setLastSyncDiagnostics((prev) => ({
+          ...prev,
+          [connectionId]: data.diagnostics!,
+        }));
+      }
 
       const nowIso = new Date().toISOString();
       const current = stateRef.current;
@@ -2611,12 +2636,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             : `${conn.institution_name}: ${newTxs.length} movimentações${cardNote} sincronizadas!`
         );
       } else if (!options?.silent) {
-        const refreshMsg = data.diagnostics?.refreshTriggered
-          ? `${conn.institution_name}: atualização solicitada ao banco! Toque novamente em 30s se acabou de fazer um gasto.`
-          : data.diagnostics?.txErrors?.length
-            ? `${conn.institution_name}: banco sem retorno de extrato (${data.diagnostics.txErrors[0]}).`
-            : `${conn.institution_name} já está atualizado!`;
-        pushToast({ message: refreshMsg, variant: "info" });
+        const fetched = data.diagnostics?.transactionsFetched ?? 0;
+        const refreshMsg = data.diagnostics?.txErrors?.length
+          ? `${conn.institution_name}: erro ao puxar extrato (${data.diagnostics.txErrors[0]}).`
+          : fetched === 0
+            ? `${conn.institution_name}: a Pluggy retornou 0 movimentações (status: ${data.diagnostics?.itemStatus ?? "?"}). Veja o Diagnóstico na aba Bancos.`
+            : data.diagnostics?.refreshTriggered
+              ? `${conn.institution_name}: atualização solicitada ao banco! Toque novamente em 30s se acabou de gastar.`
+              : `${conn.institution_name} já está atualizado!`;
+        pushToast({
+          message: refreshMsg,
+          variant: data.diagnostics?.txErrors?.length || fetched === 0 ? "warning" : "info",
+        });
       }
       return newTxs.length;
     },
@@ -2629,15 +2660,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (connections.length === 0) return 0;
       let total = 0;
       for (const conn of connections) {
-        total += await syncBankConnection(conn.id, { silent: true });
+        total += await syncBankConnection(conn.id, {
+          silent: true,
+          forceRefresh: !options?.silent,
+        });
       }
       if (!options?.silent) {
+        const hasZeroTotal = total === 0 && stateRef.current.transactions.length === 0;
         pushToast({
           message:
             total > 0
               ? `${connections.length} banco(s) sincronizado(s) — ${total} nova(s) transação(ões)!`
-              : "Todos os bancos conectados já estão atualizados!",
-          variant: total > 0 ? "chest" : "info",
+              : hasZeroTotal
+                ? "A Pluggy retornou 0 transações. Abra Bancos → Diagnóstico para ver o motivo exato."
+                : "Todos os bancos conectados já estão atualizados!",
+          variant: total > 0 ? "chest" : hasZeroTotal ? "warning" : "info",
         });
       }
       return total;
@@ -2889,6 +2926,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       loading,
       bankFilter,
       setBankFilter,
+      lastSyncDiagnostics,
       toasts,
       dismissToast,
       pushToast,
@@ -2942,6 +2980,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       loading,
       bankFilter,
       setBankFilter,
+      lastSyncDiagnostics,
       toasts,
       dismissToast,
       pushToast,
