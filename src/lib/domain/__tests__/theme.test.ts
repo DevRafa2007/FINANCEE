@@ -14,11 +14,12 @@ import {
 
 describe("theme domain engine", () => {
   describe("PRESET_THEMES & schema validation", () => {
-    it("provides 5 distinct presets that all pass Zod validation and WCAG 2.1 AA contrast", () => {
-      expect(PRESET_THEMES).toHaveLength(5);
+    it("provides 15 distinct presets that all pass Zod validation and WCAG 2.1 AA contrast", () => {
+      expect(PRESET_THEMES).toHaveLength(15);
 
       const ids = PRESET_THEMES.map((p) => p.id);
-      expect(ids).toEqual([
+      expect(new Set(ids).size).toBe(15);
+      expect(ids.slice(0, 5)).toEqual([
         "brutal-pastel",
         "arcade-noturno",
         "game-boy",
