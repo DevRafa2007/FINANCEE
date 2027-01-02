@@ -86,6 +86,7 @@ export const ThemeTokensSchema = z.object({
   soundEnabled: z.boolean(),
   motionMode: z.enum(["normal", "reduced", "off"]),
   density: z.enum(["compact", "comfortable"]),
+  languageMode: z.enum(["direct", "rpg"]).optional(),
 });
 
 export type ThemeTokens = z.infer<typeof ThemeTokensSchema>;

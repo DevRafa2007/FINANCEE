@@ -269,6 +269,18 @@ export interface UserAchievement {
   unlocked_at: string;
 }
 
+export interface SharedDebt {
+  id: string;
+  user_id: string;
+  transaction_id: string | null;
+  friend_name: string;
+  description: string;
+  amount_cents: number;
+  status: "pending" | "paid";
+  created_at: string;
+  paid_at: string | null;
+}
+
 export interface FinanceState {
   isDemo: boolean;
   userId: string;
@@ -294,4 +306,5 @@ export interface FinanceState {
   streak: Streak;
   inventory: UserInventoryItem[];
   achievements: UserAchievement[];
+  sharedDebts: SharedDebt[];
 }

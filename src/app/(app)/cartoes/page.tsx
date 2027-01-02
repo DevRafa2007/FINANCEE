@@ -371,6 +371,7 @@ export default function CartoesPage() {
     deleteCardPurchase,
     reconcileInstallment,
     markInstallmentPaid,
+    payCardInvoiceForMonth,
     syncAllBankConnections,
     pushToast,
   } = useFinance();
@@ -387,7 +388,10 @@ export default function CartoesPage() {
 
   // Selection & UI state
   const [selectedCardId, setSelectedCardId] = useState<string>("all");
-  const [selectedMonthKey, setSelectedMonthKey] = useState<string>(currentMonth);
+  const [selectedInvoiceMonth, setSelectedInvoiceMonth] = useState<string>(currentMonth);
+  const [purchaseTypeFilter, setPurchaseTypeFilter] = useState<"all" | "installments" | "single">("all");
+  const [purchaseScopeFilter, setPurchaseScopeFilter] = useState<"invoice" | "all_months">("invoice");
+  const [payingInvoice, setPayingInvoice] = useState(false);
   const [expandedPurchases, setExpandedPurchases] = useState<Record<string, boolean>>({});
   const [confirmDeletePurchaseId, setConfirmDeletePurchaseId] = useState<string | null>(null);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
@@ -561,18 +565,18 @@ export default function CartoesPage() {
       label: getShortMonthLabel(month.billingMonth),
       value: Math.round(month.totalCents) / 100,
       color:
-        month.billingMonth === selectedMonthKey
+        month.billingMonth === selectedInvoiceMonth
           ? "var(--fin-accent, #7C3AED)"
           : activeColor,
       meta: `${formatMonthLabel(month.billingMonth, false)}${
         month.billingMonth === currentMonth ? " (Fatura atual)" : ""
       }`,
     }));
-  }, [currentMonth, selectedCard?.color, selectedMonthKey, timeline]);
+  }, [currentMonth, selectedCard?.color, selectedInvoiceMonth, timeline]);
 
   const selectedMonthInstallments = useMemo(() => {
     return filteredInstallments
-      .filter((inst) => inst.billing_month === selectedMonthKey)
+      .filter((inst) => inst.billing_month === selectedInvoiceMonth)
       .map((inst) => ({
         installment: inst,
         purchase: purchaseMap.get(inst.purchase_id),
@@ -583,12 +587,22 @@ export default function CartoesPage() {
         })(),
       }))
       .sort((a, b) => b.installment.amount_cents - a.installment.amount_cents);
-  }, [cardMap, categoryMap, filteredInstallments, purchaseMap, selectedMonthKey]);
+  }, [cardMap, categoryMap, filteredInstallments, purchaseMap, selectedInvoiceMonth]);
 
   const selectedMonthTotalCents = useMemo(
     () => selectedMonthInstallments.reduce((sum, row) => sum + row.installment.amount_cents, 0),
     [selectedMonthInstallments]
   );
+
+  const selectedInvoiceUnpaidItems = useMemo(
+    () => selectedMonthInstallments.filter((row) => row.installment.status !== "paid"),
+    [selectedMonthInstallments]
+  );
+
+  const selectedInvoiceStatus: "paid" | "open" | "empty" = useMemo(() => {
+    if (selectedMonthInstallments.length === 0) return "empty";
+    return selectedInvoiceUnpaidItems.length === 0 ? "paid" : "open";
+  }, [selectedInvoiceUnpaidItems.length, selectedMonthInstallments.length]);
 
   // Open Finance <-> Manual Installment Reconciliation Scanner
   const reconciliationMatches = useMemo<ReconciliationCandidate[]>(() => {
@@ -717,6 +731,24 @@ export default function CartoesPage() {
     state.cardPurchases,
   ]);
 
+  const visiblePurchases = useMemo(() => {
+    return enrichedPurchases.filter((item) => {
+      if (purchaseScopeFilter === "invoice") {
+        const inSelectedInvoice = item.installments.some(
+          (inst) => inst.billing_month === selectedInvoiceMonth
+        );
+        if (!inSelectedInvoice) return false;
+      }
+      if (purchaseTypeFilter === "installments" && item.purchase.installment_count <= 1) {
+        return false;
+      }
+      if (purchaseTypeFilter === "single" && item.purchase.installment_count !== 1) {
+        return false;
+      }
+      return true;
+    });
+  }, [enrichedPurchases, purchaseScopeFilter, purchaseTypeFilter, selectedInvoiceMonth]);
+
   // Real monthly free cash & primary goal for Simulator
   const simulatorFinancialContext = useMemo(() => {
     const monthlyIncomeCents = state.incomes
@@ -771,6 +803,26 @@ export default function CartoesPage() {
       await markInstallmentPaid(installmentId);
     } finally {
       setPayingInstallmentId(null);
+    }
+  }
+
+  async function handlePaySelectedInvoice() {
+    if (selectedInvoiceUnpaidItems.length === 0) return;
+    setPayingInvoice(true);
+    try {
+      if (selectedCard) {
+        await payCardInvoiceForMonth(selectedCard.id, selectedInvoiceMonth);
+      } else {
+        const cardIdsWithUnpaid = Array.from(
+          new Set(selectedInvoiceUnpaidItems.map((row) => row.installment.card_id))
+        );
+        for (const cardId of cardIdsWithUnpaid) {
+          await payCardInvoiceForMonth(cardId, selectedInvoiceMonth);
+        }
+      }
+      playSfx("coin");
+    } finally {
+      setPayingInvoice(false);
     }
   }
 
@@ -1407,6 +1459,133 @@ export default function CartoesPage() {
               )}
             </div>
           </div>
+
+          {/* Seletor de Fatura por Mês */}
+          <div
+            className="p-3 space-y-3"
+            style={{
+              backgroundColor: "var(--fin-surface-alt)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <PixelIcon name="receipt" size={15} color="var(--fin-accent)" />
+                <span className="text-xs font-bold uppercase tracking-wide truncate">
+                  Fatura por Mês
+                </span>
+              </div>
+              {selectedInvoiceMonth !== currentMonth && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playSfx("click");
+                    setSelectedInvoiceMonth(currentMonth);
+                  }}
+                  className="text-[11px] font-bold underline cursor-pointer shrink-0"
+                  style={{ color: "var(--fin-accent)" }}
+                >
+                  Voltar ao mês atual
+                </button>
+              )}
+            </div>
+
+            {/* < Mês Anterior | Mês Atual (Aberta) | Próximo Mês > */}
+            <div
+              className="flex items-center justify-between gap-1.5 p-1"
+              style={{
+                backgroundColor: "var(--fin-surface)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <PixelButton
+                variant="ghost"
+                size="sm"
+                icon="chevron-left"
+                aria-label="Mês anterior"
+                onClick={() => {
+                  playSfx("click");
+                  setSelectedInvoiceMonth((prev) => addMonths(prev, -1));
+                }}
+              >
+                <span className="hidden sm:inline">Mês Anterior</span>
+              </PixelButton>
+
+              <div className="flex flex-col items-center justify-center min-w-0 px-1 text-center">
+                <span className="font-pixel-heading text-xs sm:text-sm font-bold capitalize truncate">
+                  {selectedInvoiceMonth === currentMonth
+                    ? `${formatMonthLabel(selectedInvoiceMonth, true)} (Atual)`
+                    : formatMonthLabel(selectedInvoiceMonth, false)}
+                </span>
+                <div className="mt-0.5">
+                  <PixelBadge
+                    variant={
+                      selectedInvoiceStatus === "paid"
+                        ? "income"
+                        : selectedInvoiceStatus === "open"
+                          ? "warning"
+                          : "muted"
+                    }
+                    icon={selectedInvoiceStatus === "paid" ? "check" : "calendar"}
+                  >
+                    {selectedInvoiceStatus === "paid" ? "Paga" : "Aberta"}
+                  </PixelBadge>
+                </div>
+              </div>
+
+              <PixelButton
+                variant="ghost"
+                size="sm"
+                icon="chevron-right"
+                aria-label="Próximo mês"
+                onClick={() => {
+                  playSfx("click");
+                  setSelectedInvoiceMonth((prev) => addMonths(prev, 1));
+                }}
+              >
+                <span className="hidden sm:inline">Próximo Mês</span>
+              </PixelButton>
+            </div>
+
+            {/* Selected invoice total + closing/due + 1-tap Pay button */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-baseline gap-2 flex-wrap">
+                  <span className="font-pixel-heading text-lg sm:text-xl font-bold tabular-nums">
+                    {formatBRL(selectedMonthTotalCents, { hide: privacyMode })}
+                  </span>
+                  <span className="text-[11px] font-semibold" style={{ color: "var(--fin-text-muted)" }}>
+                    ({selectedMonthInstallments.length}{" "}
+                    {selectedMonthInstallments.length === 1 ? "lançamento" : "lançamentos"})
+                  </span>
+                </div>
+                <p className="text-[11px] font-semibold" style={{ color: "var(--fin-text-muted)" }}>
+                  {selectedCard
+                    ? `Fechamento dia ${selectedCard.closing_day} • Vencimento dia ${selectedCard.due_day}`
+                    : `Consolidado de ${state.cards.length} ${state.cards.length === 1 ? "cartão" : "cartões"}`}
+                </p>
+              </div>
+
+              {selectedInvoiceUnpaidItems.length > 0 ? (
+                <PixelButton
+                  variant="primary"
+                  size="sm"
+                  icon="check"
+                  loading={payingInvoice}
+                  onClick={() => void handlePaySelectedInvoice()}
+                  className="w-full sm:w-auto shrink-0"
+                >
+                  Marcar Fatura como Paga
+                </PixelButton>
+              ) : selectedMonthInstallments.length > 0 ? (
+                <PixelBadge variant="income" icon="check" className="self-start sm:self-center">
+                  Fatura quitada
+                </PixelBadge>
+              ) : null}
+            </div>
+          </div>
         </PixelCard>
       )}
 
@@ -1464,7 +1643,7 @@ export default function CartoesPage() {
             className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar"
           >
             {timeline.map((item) => {
-              const isSelected = item.billingMonth === selectedMonthKey;
+              const isSelected = item.billingMonth === selectedInvoiceMonth;
               const isCurrent = item.billingMonth === currentMonth;
               return (
                 <button
@@ -1474,7 +1653,7 @@ export default function CartoesPage() {
                   aria-selected={isSelected}
                   onClick={() => {
                     playSfx("click");
-                    setSelectedMonthKey(item.billingMonth);
+                    setSelectedInvoiceMonth(item.billingMonth);
                   }}
                   className="shrink-0 min-h-[48px] px-2.5 py-1.5 text-left flex flex-col justify-center cursor-pointer pixel-press"
                   style={{
@@ -1517,7 +1696,7 @@ export default function CartoesPage() {
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="font-pixel-heading text-sm font-bold truncate">
-                  Fatura de {formatMonthLabel(selectedMonthKey, false)}
+                  Fatura de {formatMonthLabel(selectedInvoiceMonth, false)}
                 </p>
                 <p className="text-[11px] font-semibold" style={{ color: "var(--fin-text-muted)" }}>
                   {selectedMonthInstallments.length}{" "}
@@ -1540,7 +1719,7 @@ export default function CartoesPage() {
                 }}
               >
                 <PixelIcon name="check" size={14} color="var(--fin-income-color)" />
-                <span>Nenhuma parcela caindo em {formatMonthLabel(selectedMonthKey, false)}!</span>
+                <span>Nenhuma parcela caindo em {formatMonthLabel(selectedInvoiceMonth, false)}!</span>
               </div>
             ) : (
               <div className="space-y-2">
@@ -1624,41 +1803,134 @@ export default function CartoesPage() {
         </PixelCard>
       )}
 
-      {/* Active Installment Purchases List */}
-      <section className="space-y-2.5">
+      {/* Purchases List with Type & Scope Filters */}
+      <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <PixelIcon name="scroll" size={16} color="var(--fin-primary)" />
-            <h2 className="font-pixel-heading text-base font-bold">
-              Compras Parceladas Ativas
+            <h2 className="font-pixel-heading text-base font-bold truncate">
+              Compras no Cartão
             </h2>
           </div>
           <PixelBadge variant="default">
-            {enrichedPurchases.filter((p) => !p.isFullyPaid).length} ativas
+            {visiblePurchases.length} {visiblePurchases.length === 1 ? "compra" : "compras"}
           </PixelBadge>
         </div>
 
-        {enrichedPurchases.length === 0 ? (
+        {/* Filter Bar: Scope Toggle (Desta Fatura vs Todos os Meses) + Type Pills (Tudo / Só Parcelados / À vista) */}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          {/* Scope Toggle */}
+          <div
+            role="group"
+            aria-label="Período das compras"
+            className="grid grid-cols-2 gap-1.5 sm:flex sm:items-center"
+          >
+            {(
+              [
+                {
+                  id: "invoice",
+                  label: `Desta Fatura (${formatMonthLabel(selectedInvoiceMonth, true)})`,
+                },
+                { id: "all_months", label: "Todos os Meses" },
+              ] as const
+            ).map((scope) => {
+              const active = purchaseScopeFilter === scope.id;
+              return (
+                <button
+                  key={scope.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    playSfx("click");
+                    setPurchaseScopeFilter(scope.id);
+                  }}
+                  className="min-h-[38px] px-2.5 py-1.5 text-xs font-bold cursor-pointer pixel-press truncate"
+                  style={{
+                    backgroundColor: active ? "var(--fin-accent)" : "var(--fin-surface)",
+                    color: active ? "#FFFFFF" : "var(--fin-text)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  {scope.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Type Filter Pills */}
+          <div
+            role="group"
+            aria-label="Filtrar tipo de compra"
+            className="grid grid-cols-3 gap-1.5 sm:flex sm:items-center"
+          >
+            {(
+              [
+                { id: "all", label: "Tudo" },
+                { id: "installments", label: "Só Parcelados" },
+                { id: "single", label: "À vista" },
+              ] as const
+            ).map((pill) => {
+              const active = purchaseTypeFilter === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    playSfx("click");
+                    setPurchaseTypeFilter(pill.id);
+                  }}
+                  className="min-h-[38px] px-2.5 py-1.5 text-xs font-bold cursor-pointer pixel-press truncate"
+                  style={{
+                    backgroundColor: active ? "var(--fin-primary)" : "var(--fin-surface-alt)",
+                    color: active ? "var(--fin-primary-text)" : "var(--fin-text)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {visiblePurchases.length === 0 ? (
           <PixelCard variant="alt" padding="md" className="text-center space-y-2.5">
-            <p className="text-sm font-bold">Nenhuma compra parcelada neste filtro</p>
+            <p className="text-sm font-bold">Nenhuma compra encontrada neste filtro</p>
             <p className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
-              Lance suas compras no crédito com legenda clara para saber exatamente quanto já está
-              comprometido nos próximos meses.
+              {purchaseScopeFilter === "invoice"
+                ? `Não há compras correspondentes na fatura de ${formatMonthLabel(selectedInvoiceMonth, false)}.`
+                : "Lance suas compras no crédito com legenda clara para acompanhar suas faturas."}
             </p>
-            <div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {purchaseScopeFilter === "invoice" && enrichedPurchases.length > 0 && (
+                <PixelButton
+                  variant="secondary"
+                  size="sm"
+                  icon="calendar"
+                  onClick={() => {
+                    playSfx("click");
+                    setPurchaseScopeFilter("all_months");
+                  }}
+                >
+                  Ver Todos os Meses
+                </PixelButton>
+              )}
               <PixelButton
                 variant="primary"
                 size="sm"
                 icon="plus"
                 onClick={() => handleOpenNewPurchase()}
               >
-                Lançar compra parcelada
+                Lançar compra
               </PixelButton>
             </div>
           </PixelCard>
         ) : (
           <div className="space-y-3">
-            {enrichedPurchases.map((item) => {
+            {visiblePurchases.map((item) => {
               const { purchase, card, category, installments } = item;
               const isExpanded = Boolean(expandedPurchases[purchase.id]);
               const isConfirmingDelete = confirmDeletePurchaseId === purchase.id;

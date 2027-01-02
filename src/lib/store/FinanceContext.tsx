@@ -45,6 +45,7 @@ import type {
   LabelRule,
   NavTabKey,
   RecurringBill,
+  SharedDebt,
   Transaction,
   WidgetKey,
 } from "@/types/finance";
@@ -165,6 +166,7 @@ function mergeFinanceStates(server: FinanceState, local: FinanceState): FinanceS
     goalContributions: mergeById(server.goalContributions, local.goalContributions),
     inventory: mergeById(server.inventory, local.inventory),
     achievements: mergeById(server.achievements, local.achievements),
+    sharedDebts: mergeById(server.sharedDebts ?? [], local.sharedDebts ?? []),
   };
 }
 
@@ -294,6 +296,21 @@ interface FinanceContextValue {
     source?: "open_finance" | "ofx_csv"
   ) => Promise<number>;
   autoCategorizeExistingTransactions: () => Promise<number>;
+  markInternalTransfer: (txId1: string, txId2: string) => Promise<void>;
+  batchApplyRuleToExisting: (
+    pattern: string,
+    targetLabel: string,
+    categoryId: string | null
+  ) => Promise<number>;
+  // Shared debts ("Quem me deve?" / Rachar Conta)
+  addSharedDebt: (input: {
+    friend_name: string;
+    description: string;
+    amount_cents: number;
+    transaction_id?: string | null;
+  }) => Promise<void>;
+  toggleSharedDebtPaid: (debtId: string) => Promise<void>;
+  deleteSharedDebt: (debtId: string) => Promise<void>;
   // Cards & Installments
   addCard: (input: AddCardInput) => Promise<void>;
   updateCard: (
@@ -315,6 +332,7 @@ interface FinanceContextValue {
   deleteCardPurchase: (purchaseId: string) => Promise<void>;
   reconcileInstallment: (installmentId: string, transactionId: string) => Promise<void>;
   markInstallmentPaid: (installmentId: string) => Promise<void>;
+  payCardInvoiceForMonth: (cardId: string, billingMonth: string) => Promise<number>;
   // Plan (Income, Fixed Bills, Investments, Envelopes, Closing)
   addIncome: (input: Omit<Income, "id" | "user_id">) => Promise<void>;
   deleteIncome: (id: string) => Promise<void>;
@@ -350,6 +368,7 @@ interface FinanceContextValue {
     institutionName?: string
   ) => Promise<void>;
   deleteAccount: (accountId: string) => Promise<void>;
+  cleanupZeroPlaceholderAccounts: () => Promise<number>;
   addBankConnection: (input: {
     provider: "pluggy" | "meupluggy" | "sandbox" | "manual";
     institution_name: string;
@@ -364,6 +383,7 @@ interface FinanceContextValue {
   // Gamification shop
   buyStreakShield: () => Promise<boolean>;
   buyCosmeticItem: (itemKey: string, itemType: "theme" | "mascot" | "pattern", costCoins: number) => Promise<boolean>;
+  claimWeeklyChallenge: (challengeKey: string, coinReward: number, xpReward: number) => Promise<void>;
   // Demo & Account helpers
   loadSampleData: () => Promise<void>;
   signOut: () => Promise<void>;
@@ -619,6 +639,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         streakRes,
         invRes,
         achRes,
+        sharedDebtsRes,
       ] = await Promise.all([
         supabase.from("profiles").select("*").eq("id", user.id).single(),
         supabase.from("home_layouts").select("*").eq("user_id", user.id).maybeSingle(),
@@ -642,6 +663,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         supabase.from("streaks").select("*").eq("user_id", user.id).maybeSingle(),
         supabase.from("user_inventory").select("*").eq("user_id", user.id),
         supabase.from("user_achievements").select("*").eq("user_id", user.id),
+        supabase.from("shared_debts").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
       ]);
 
       const base = buildEmptyUserState(user.id, user.email ?? null, displayName);
@@ -692,6 +714,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         streak: streakRes.data ?? base.streak,
         inventory: invRes.data ?? [],
         achievements: achRes.data ?? [],
+        sharedDebts: (sharedDebtsRes.data ?? []) as SharedDebt[],
       };
 
       const cached = readUserCache(user.id);
@@ -1291,6 +1314,289 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     );
     return updates.length;
   }, [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]);
+
+  const markInternalTransfer = useCallback(
+    async (txId1: string, txId2: string) => {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          transactions: prev.transactions.map((t) =>
+            t.id === txId1
+              ? { ...t, type: "transfer", transfer_pair_id: txId2 }
+              : t.id === txId2
+                ? { ...t, type: "transfer", transfer_pair_id: txId1 }
+                : t
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("transactions")
+          .update({ type: "transfer", transfer_pair_id: txId2 })
+          .eq("id", txId1);
+        await supabase
+          .from("transactions")
+          .update({ type: "transfer", transfer_pair_id: txId1 })
+          .eq("id", txId2);
+      }
+      pushToast({ message: "Marcado como transferência entre suas contas!", variant: "success" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const batchApplyRuleToExisting = useCallback(
+    async (pattern: string, targetLabel: string, categoryId: string | null): Promise<number> => {
+      const needle = pattern.trim().toUpperCase();
+      if (!needle) return 0;
+      const current = stateRef.current;
+      const matchingIds = current.transactions
+        .filter((t) => (t.bank_description || "").toUpperCase().includes(needle))
+        .map((t) => t.id);
+
+      if (matchingIds.length === 0) return 0;
+      const idSet = new Set(matchingIds);
+
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          transactions: prev.transactions.map((t) =>
+            idSet.has(t.id)
+              ? { ...t, user_label: targetLabel.trim(), category_id: categoryId, is_labeled: true }
+              : t
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+
+      if (!next.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("transactions")
+          .update({ user_label: targetLabel.trim(), category_id: categoryId, is_labeled: true })
+          .in("id", matchingIds);
+      }
+
+      pushToast({
+        message: `Aplicado em ${matchingIds.length} transação(ões) do extrato!`,
+        variant: "success",
+      });
+      return matchingIds.length;
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const addSharedDebt = useCallback(
+    async (input: {
+      friend_name: string;
+      description: string;
+      amount_cents: number;
+      transaction_id?: string | null;
+    }) => {
+      const current = stateRef.current;
+      const item: SharedDebt = {
+        id: makeId("sd"),
+        user_id: current.userId,
+        transaction_id: input.transaction_id ?? null,
+        friend_name: input.friend_name.trim(),
+        description: input.description.trim(),
+        amount_cents: Math.max(1, Math.round(input.amount_cents)),
+        status: "pending",
+        created_at: new Date().toISOString(),
+        paid_at: null,
+      };
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          sharedDebts: [item, ...(prev.sharedDebts ?? [])],
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        const { error } = await supabase.from("shared_debts").insert(item);
+        if (error) console.error("Erro ao salvar conta dividida:", error.message);
+      }
+      pushToast({ message: `Registrado: ${item.friend_name} te deve!`, variant: "success" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const toggleSharedDebtPaid = useCallback(
+    async (debtId: string) => {
+      const current = stateRef.current;
+      const target = (current.sharedDebts ?? []).find((d) => d.id === debtId);
+      if (!target) return;
+      const nextStatus: "pending" | "paid" = target.status === "paid" ? "pending" : "paid";
+      const paidAt = nextStatus === "paid" ? new Date().toISOString() : null;
+
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          sharedDebts: (prev.sharedDebts ?? []).map((d) =>
+            d.id === debtId ? { ...d, status: nextStatus, paid_at: paidAt } : d
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        await supabase
+          .from("shared_debts")
+          .update({ status: nextStatus, paid_at: paidAt })
+          .eq("id", debtId);
+      }
+      if (nextStatus === "paid") {
+        await awardXpAndCoins("shared_debt_paid", 10, 5, `${target.friend_name} acertou a conta!`);
+      }
+    },
+    [applyState, awardXpAndCoins, persistDemoIfNeeded]
+  );
+
+  const deleteSharedDebt = useCallback(
+    async (debtId: string) => {
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          sharedDebts: (prev.sharedDebts ?? []).filter((d) => d.id !== debtId),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+      if (!next.isDemo) {
+        const supabase = createClient();
+        await supabase.from("shared_debts").delete().eq("id", debtId);
+      }
+      pushToast({ message: "Registro removido.", variant: "info" });
+    },
+    [applyState, persistDemoIfNeeded, pushToast]
+  );
+
+  const payCardInvoiceForMonth = useCallback(
+    async (cardId: string, billingMonth: string): Promise<number> => {
+      const current = stateRef.current;
+      const targetIds = current.cardInstallments
+        .filter(
+          (i) => i.card_id === cardId && i.billing_month === billingMonth && i.status !== "paid"
+        )
+        .map((i) => i.id);
+
+      if (targetIds.length === 0) {
+        pushToast({ message: "Todas as compras dessa fatura já estão pagas!", variant: "info" });
+        return 0;
+      }
+
+      const idSet = new Set(targetIds);
+      const next = applyState((prev) => {
+        const merged: FinanceState = {
+          ...prev,
+          cardInstallments: prev.cardInstallments.map((i) =>
+            idSet.has(i.id) ? { ...i, status: "paid" as const } : i
+          ),
+        };
+        persistDemoIfNeeded(merged);
+        return merged;
+      });
+
+      if (!next.isDemo) {
+        const supabase = createClient();
+        await supabase.from("card_installments").update({ status: "paid" }).in("id", targetIds);
+      }
+
+      await awardXpAndCoins(
+        "pay_card_invoice",
+        25,
+        15,
+        `Fatura paga! (${targetIds.length} lançamentos quitados)`
+      );
+      return targetIds.length;
+    },
+    [applyState, awardXpAndCoins, persistDemoIfNeeded, pushToast]
+  );
+
+  const cleanupZeroPlaceholderAccounts = useCallback(async (): Promise<number> => {
+    const current = stateRef.current;
+    const usedAccountIds = new Set(
+      current.transactions.map((t) => t.account_id).filter(Boolean)
+    );
+    const byInst = new Map<string, Account[]>();
+    for (const acc of current.accounts) {
+      if (acc.is_archived) continue;
+      const key = acc.institution_name.toLowerCase();
+      const list = byInst.get(key) ?? [];
+      list.push(acc);
+      byInst.set(key, list);
+    }
+
+    const toArchive: string[] = [];
+    for (const list of byInst.values()) {
+      if (list.length <= 1) continue;
+      const hasRealBalance = list.some((a) => a.balance_cents !== 0 || usedAccountIds.has(a.id));
+      if (!hasRealBalance) continue;
+      for (const acc of list) {
+        if (acc.balance_cents === 0 && !usedAccountIds.has(acc.id)) {
+          toArchive.push(acc.id);
+        }
+      }
+    }
+
+    if (toArchive.length === 0) {
+      pushToast({ message: "Nenhuma conta duplicada/zerada para limpar!", variant: "info" });
+      return 0;
+    }
+
+    const idSet = new Set(toArchive);
+    const next = applyState((prev) => {
+      const merged: FinanceState = {
+        ...prev,
+        accounts: prev.accounts.filter((a) => !idSet.has(a.id)),
+      };
+      persistDemoIfNeeded(merged);
+      return merged;
+    });
+
+    if (!next.isDemo) {
+      const supabase = createClient();
+      await supabase.from("accounts").update({ is_archived: true }).in("id", toArchive);
+    }
+
+    pushToast({
+      message: `${toArchive.length} conta(s) duplicada(s)/zerada(s) arquivada(s)!`,
+      variant: "success",
+    });
+    return toArchive.length;
+  }, [applyState, persistDemoIfNeeded, pushToast]);
+
+  const claimWeeklyChallenge = useCallback(
+    async (challengeKey: string, coinReward: number, xpReward: number) => {
+      if (typeof window !== "undefined") {
+        try {
+          const raw = window.localStorage.getItem("financee_weekly_claimed_v1");
+          const list = raw ? (JSON.parse(raw) as string[]) : [];
+          if (list.includes(challengeKey)) return;
+          window.localStorage.setItem(
+            "financee_weekly_claimed_v1",
+            JSON.stringify([...list, challengeKey])
+          );
+        } catch {
+          // ignore
+        }
+      }
+      await awardXpAndCoins(
+        `weekly_challenge:${challengeKey}`,
+        xpReward,
+        coinReward,
+        "Desafio semanal concluído!",
+        "chest"
+      );
+    },
+    [awardXpAndCoins]
+  );
 
   const updateCard = useCallback(
     async (
@@ -3112,6 +3418,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteLabelRule,
       importBankTransactions,
       autoCategorizeExistingTransactions,
+      markInternalTransfer,
+      batchApplyRuleToExisting,
+      addSharedDebt,
+      toggleSharedDebtPaid,
+      deleteSharedDebt,
       addCard,
       updateCard,
       deleteCard,
@@ -3120,6 +3431,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteCardPurchase,
       reconcileInstallment,
       markInstallmentPaid,
+      payCardInvoiceForMonth,
       addIncome,
       deleteIncome,
       addRecurringBill,
@@ -3138,12 +3450,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       updateAccountVisual,
       updateBankColor,
       deleteAccount,
+      cleanupZeroPlaceholderAccounts,
       addBankConnection,
       syncBankConnection,
       syncAllBankConnections,
       disconnectBank,
       buyStreakShield,
       buyCosmeticItem,
+      claimWeeklyChallenge,
       loadSampleData,
       signOut,
     }),
@@ -3169,6 +3483,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteLabelRule,
       importBankTransactions,
       autoCategorizeExistingTransactions,
+      markInternalTransfer,
+      batchApplyRuleToExisting,
+      addSharedDebt,
+      toggleSharedDebtPaid,
+      deleteSharedDebt,
       addCard,
       updateCard,
       deleteCard,
@@ -3177,6 +3496,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       deleteCardPurchase,
       reconcileInstallment,
       markInstallmentPaid,
+      payCardInvoiceForMonth,
       addIncome,
       deleteIncome,
       addRecurringBill,
@@ -3195,12 +3515,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       updateAccountVisual,
       updateBankColor,
       deleteAccount,
+      cleanupZeroPlaceholderAccounts,
       addBankConnection,
       syncBankConnection,
       syncAllBankConnections,
       disconnectBank,
       buyStreakShield,
       buyCosmeticItem,
+      claimWeeklyChallenge,
       loadSampleData,
       signOut,
     ]

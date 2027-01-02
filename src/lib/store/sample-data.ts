@@ -552,6 +552,19 @@ export function buildDemoFinanceState(userId = "demo-user", email: string | null
       { id: "ach-2", user_id: userId, achievement_key: "streak_3", unlocked_at: `${addMonths(currentMonth, -4)}-28T10:00:00Z` },
       { id: "ach-3", user_id: userId, achievement_key: "streak_6", unlocked_at: `${prevMonth}-28T10:00:00Z` },
     ],
+    sharedDebts: [
+      {
+        id: "sd-1",
+        user_id: userId,
+        transaction_id: "tx-3",
+        friend_name: "Lucas",
+        description: "Churrasco de sábado (parte dele)",
+        amount_cents: 6500,
+        status: "pending",
+        created_at: `${currentMonth}-11T20:00:00Z`,
+        paid_at: null,
+      },
+    ],
   };
 }
 
@@ -612,5 +625,6 @@ export function buildEmptyUserState(userId: string, email: string | null, displa
     },
     inventory: [],
     achievements: [],
+    sharedDebts: [],
   };
 }

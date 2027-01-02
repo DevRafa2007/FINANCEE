@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useFinance } from "@/lib/store/FinanceContext";
 import { useTheme } from "@/components/theme/ThemeProvider";
@@ -10,13 +10,26 @@ import {
   getFlameStage,
   type AchievementStats,
 } from "@/lib/domain/gamification";
+import {
+  buildWeeklyChallenges,
+  type WeeklyChallenge,
+} from "@/lib/domain/analytics-6m";
 import { PRESET_THEMES, type PresetTheme, type ThemeTokens } from "@/lib/domain/theme";
 import { PixelCard } from "@/components/pixel/PixelCard";
 import { PixelButton } from "@/components/pixel/PixelButton";
 import { PixelBadge } from "@/components/pixel/PixelBadge";
 import { PixelBar } from "@/components/pixel/PixelBar";
-import { PixelIcon } from "@/components/pixel/PixelIcon";
+import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
 import { PixelMascot } from "@/components/pixel/PixelMascot";
+
+const WEEKLY_CLAIMED_STORAGE_KEY = "financee_weekly_claimed_v1";
+
+function mapChallengeIcon(icon: string): PixelIconName {
+  if (icon === "piggy-bank") return "chest";
+  if (icon === "shield-check") return "shield";
+  if (icon === "tag") return "tag";
+  return "target";
+}
 
 const SHOP_THEMES: ReadonlyArray<{
   presetId: PresetTheme["id"];
@@ -109,6 +122,7 @@ export default function PerfilPage() {
     state,
     buyStreakShield,
     buyCosmeticItem,
+    claimWeeklyChallenge,
     updateProfile,
     pushToast,
   } = useFinance();
@@ -116,6 +130,54 @@ export default function PerfilPage() {
 
   const [achFilter, setAchFilter] = useState<"all" | "unlocked" | "locked">("all");
   const [buyingKey, setBuyingKey] = useState<string | null>(null);
+  const [claimedWeeklyKeys, setClaimedWeeklyKeys] = useState<string[]>([]);
+  const [claimingChallengeKey, setClaimingChallengeKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(WEEKLY_CLAIMED_STORAGE_KEY);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        setClaimedWeeklyKeys(parsed.filter((v): v is string => typeof v === "string"));
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const weeklyChallenges = useMemo(
+    () =>
+      buildWeeklyChallenges({
+        transactions: state.transactions,
+        goals: state.goals,
+        streak: state.streak,
+        claimedKeys: claimedWeeklyKeys,
+      }),
+    [claimedWeeklyKeys, state.goals, state.streak, state.transactions]
+  );
+
+  const completedWeeklyCount = weeklyChallenges.filter((c) => c.completed).length;
+
+  const handleClaimChallenge = async (challenge: WeeklyChallenge) => {
+    if (!challenge.completed || challenge.claimed) return;
+    setClaimingChallengeKey(challenge.key);
+    try {
+      await claimWeeklyChallenge(challenge.key, challenge.coinReward, challenge.xpReward);
+      setClaimedWeeklyKeys((prev) => {
+        if (prev.includes(challenge.key)) return prev;
+        const next = [...prev, challenge.key];
+        try {
+          window.localStorage.setItem(WEEKLY_CLAIMED_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    } finally {
+      setClaimingChallengeKey(null);
+    }
+  };
 
   const levelInfo = useMemo(
     () => calculateLevelFromXp(state.profile.xp),
@@ -344,6 +406,122 @@ export default function PerfilPage() {
               Ativos
             </div>
           </div>
+        </div>
+      </PixelCard>
+
+      {/* Desafios da Semana */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="target" size={18} />
+            <div>
+              <h2 className="font-pixel-heading text-base font-bold leading-tight">
+                Desafios da Semana
+              </h2>
+              <p className="text-[11px]" style={{ color: "var(--fin-text-muted)" }}>
+                Missões rápidas para ganhar moedas e XP extras mantendo sua vida financeira em dia.
+              </p>
+            </div>
+          </div>
+          <PixelBadge variant="accent" icon="star" size="md">
+            {completedWeeklyCount} / {weeklyChallenges.length}
+          </PixelBadge>
+        </div>
+
+        <div className="space-y-2.5">
+          {weeklyChallenges.map((challenge) => (
+            <div
+              key={challenge.key}
+              className="p-3 space-y-2.5"
+              style={{
+                backgroundColor: challenge.claimed
+                  ? "var(--fin-surface-alt)"
+                  : "var(--fin-surface)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span
+                    className="w-9 h-9 flex items-center justify-center shrink-0"
+                    style={{
+                      backgroundColor: challenge.completed
+                        ? "var(--fin-secondary)"
+                        : "var(--fin-surface-alt)",
+                      color: challenge.completed
+                        ? "var(--fin-secondary-text)"
+                        : "var(--fin-text-muted)",
+                      border: "2px solid var(--fin-border)",
+                      borderRadius: "var(--fin-border-radius)",
+                    }}
+                  >
+                    <PixelIcon
+                      name={challenge.claimed ? "check" : mapChallengeIcon(challenge.icon)}
+                      size={18}
+                    />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-bold text-xs sm:text-sm leading-tight">
+                      {challenge.title}
+                    </div>
+                    <p
+                      className="text-[11px] mt-0.5 leading-snug"
+                      style={{ color: "var(--fin-text-muted)" }}
+                    >
+                      {challenge.description}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <PixelBadge variant="accent">+{challenge.xpReward} XP</PixelBadge>
+                </div>
+              </div>
+
+              <PixelBar
+                value={challenge.current}
+                max={challenge.target}
+                color={
+                  challenge.completed
+                    ? "var(--fin-income-color)"
+                    : "var(--fin-accent)"
+                }
+                rightLabel={`${challenge.current}/${challenge.target}`}
+                height={12}
+                segments={challenge.target >= 5 ? 5 : 4}
+              />
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                {challenge.claimed ? (
+                  <PixelBadge variant="income" icon="check">
+                    Recompensa resgatada
+                  </PixelBadge>
+                ) : challenge.completed ? (
+                  <PixelBadge variant="income" icon="sparkle">
+                    Desafio concluído!
+                  </PixelBadge>
+                ) : (
+                  <PixelBadge variant="muted">Em progresso</PixelBadge>
+                )}
+
+                {challenge.completed && !challenge.claimed ? (
+                  <PixelButton
+                    size="sm"
+                    variant="primary"
+                    icon="coin"
+                    loading={claimingChallengeKey === challenge.key}
+                    onClick={() => void handleClaimChallenge(challenge)}
+                  >
+                    Resgatar +{challenge.coinReward} moedas
+                  </PixelButton>
+                ) : !challenge.claimed ? (
+                  <PixelBadge variant="warning" icon="coin">
+                    +{challenge.coinReward} moedas
+                  </PixelBadge>
+                ) : null}
+              </div>
+            </div>
+          ))}
         </div>
       </PixelCard>
 

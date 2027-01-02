@@ -3,6 +3,12 @@
 import React, { useMemo, useState } from "react";
 import clsx from "clsx";
 import { useFinance } from "@/lib/store/FinanceContext";
+import { useTheme } from "@/components/theme/ThemeProvider";
+import { getAppCopy } from "@/lib/domain/copy-mode";
+import {
+  calculateCompoundProjection,
+  calculateEmergencyFundTarget,
+} from "@/lib/domain/analytics-6m";
 import {
   calculateDebtBossStatus,
   calculateGoalPlan,
@@ -26,6 +32,7 @@ import { PixelBadge } from "@/components/pixel/PixelBadge";
 import { PixelBar } from "@/components/pixel/PixelBar";
 import { PixelButton } from "@/components/pixel/PixelButton";
 import { PixelCard } from "@/components/pixel/PixelCard";
+import { PixelBarChart, type PixelChartPoint } from "@/components/pixel/PixelCharts";
 import { PixelIcon, type PixelIconName } from "@/components/pixel/PixelIcon";
 import { BankFilterBar } from "@/components/shell/BankFilterBar";
 import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
@@ -33,7 +40,7 @@ import { PixelInput, PixelSelect } from "@/components/pixel/PixelInput";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import type { Goal, GoalKind, Priority } from "@/types/finance";
 
-type MetasViewMode = "list" | "map";
+type MetasTab = "savings" | "debts" | "map" | "compound";
 
 const GOAL_SPRITE_OPTIONS: ReadonlyArray<{ value: PixelIconName; label: string }> = [
   { value: "shop", label: "Loja" },
@@ -312,11 +319,25 @@ export default function MetasPage() {
     [fullState, bankFilter]
   );
 
+  const { tokens } = useTheme();
+  const copy = useMemo(
+    () => getAppCopy(tokens.languageMode ?? "direct"),
+    [tokens.languageMode]
+  );
+
   const hide = state.profile.privacy_mode;
   const todayISO = getCurrentDateISO();
   const currentMonthKey = getCurrentMonthKey();
 
-  const [viewMode, setViewMode] = useState<MetasViewMode>("list");
+  const [activeTab, setActiveTab] = useState<MetasTab>("savings");
+  const [emergencyMonths, setEmergencyMonths] = useState<3 | 6>(6);
+  const [creatingEmergency, setCreatingEmergency] = useState(false);
+
+  // Compound Interest Simulator state
+  const [simMonthlyCents, setSimMonthlyCents] = useState<number>(50000);
+  const [simInitialInput, setSimInitialInput] = useState<string>("1000,00");
+  const [simAnnualRate, setSimAnnualRate] = useState<number>(11);
+
   const [expandedWhatIfIds, setExpandedWhatIfIds] = useState<Record<string, boolean>>({});
   const [buyingShield, setBuyingShield] = useState(false);
 
@@ -348,6 +369,129 @@ export default function MetasPage() {
     () => getFlameStage(state.streak.current_months),
     [state.streak.current_months]
   );
+
+  const savingsGoals = useMemo(
+    () => state.goals.filter((g) => g.kind === "savings"),
+    [state.goals]
+  );
+
+  const debtGoals = useMemo(
+    () => state.goals.filter((g) => g.kind === "debt_boss"),
+    [state.goals]
+  );
+
+  const totalDebtRemainingCents = useMemo(
+    () =>
+      debtGoals.reduce(
+        (sum, g) => sum + Math.max(0, g.target_cents - g.current_cents),
+        0
+      ),
+    [debtGoals]
+  );
+
+  // Emergency Fund automatic calculation
+  const emergencyGoal = useMemo(
+    () =>
+      savingsGoals.find((g) => {
+        const norm = g.name
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase();
+        return norm.includes("reserva") || norm.includes("emergenc");
+      }) ?? null,
+    [savingsGoals]
+  );
+
+  const savingsAndInvestmentCents = useMemo(
+    () =>
+      state.accounts
+        .filter(
+          (acc) =>
+            !acc.is_archived &&
+            (acc.type === "savings" || acc.type === "investment") &&
+            acc.balance_cents > 0
+        )
+        .reduce((sum, acc) => sum + acc.balance_cents, 0),
+    [state.accounts]
+  );
+
+  const emergencyCurrentCents = useMemo(() => {
+    if (emergencyGoal) {
+      return Math.max(emergencyGoal.current_cents, 0);
+    }
+    return savingsAndInvestmentCents;
+  }, [emergencyGoal, savingsAndInvestmentCents]);
+
+  const emergencyTarget = useMemo(
+    () =>
+      calculateEmergencyFundTarget({
+        transactions: state.transactions,
+        monthsCoverage: emergencyMonths,
+        referenceMonth: currentMonthKey,
+      }),
+    [state.transactions, emergencyMonths, currentMonthKey]
+  );
+
+  const emergencyMonthsCovered = useMemo(
+    () => emergencyTarget.monthsCoveredByCurrent(emergencyCurrentCents),
+    [emergencyTarget, emergencyCurrentCents]
+  );
+
+  const emergencyProgressPercent = useMemo(() => {
+    if (emergencyTarget.targetCents <= 0) return 0;
+    return Math.min(
+      100,
+      Math.round((emergencyCurrentCents / emergencyTarget.targetCents) * 100)
+    );
+  }, [emergencyCurrentCents, emergencyTarget.targetCents]);
+
+  // Compound Interest Simulator calculation
+  const simInitialCents = useMemo(
+    () => parseBRLToCents(simInitialInput),
+    [simInitialInput]
+  );
+
+  const compoundProjection = useMemo(
+    () =>
+      calculateCompoundProjection({
+        monthlyCents: simMonthlyCents,
+        initialCents: simInitialCents,
+        annualRatePercent: simAnnualRate,
+        yearsList: [1, 3, 5, 10],
+      }),
+    [simMonthlyCents, simInitialCents, simAnnualRate]
+  );
+
+  const compoundChartData: PixelChartPoint[] = useMemo(
+    () =>
+      compoundProjection.map((pt) => ({
+        label: `${pt.years} ${pt.years === 1 ? "ano" : "anos"}`,
+        value: Math.round(pt.totalInvestedCents / 100),
+        secondaryValue: Math.round(pt.interestEarnedCents / 100),
+        meta: `Total acumulado: ${formatBRL(pt.projectedTotalCents, { hide })}`,
+      })),
+    [compoundProjection, hide]
+  );
+
+  const handleCreateEmergencyGoal = async () => {
+    setCreatingEmergency(true);
+    try {
+      await addGoal({
+        name: "Reserva de Emergência",
+        kind: "savings",
+        sprite: "gem",
+        color: "#10B981",
+        target_cents: emergencyTarget.targetCents,
+        current_cents: savingsAndInvestmentCents,
+        deadline: `${addMonths(currentMonthKey, 12)}-28`,
+        monthly_yield_rate: 0.0085,
+        priority: "high",
+        linked_account_id: null,
+      });
+    } finally {
+      setCreatingEmergency(false);
+    }
+  };
 
   const totalToSeparateThisMonthCents = useMemo(() => {
     return state.goals
@@ -497,7 +641,7 @@ export default function MetasPage() {
             setCreateOpen(true);
           }}
         >
-          Nova Meta / Chefão
+          {copy.newGoalOrDebt}
         </PixelButton>
       </div>
 
@@ -621,23 +765,49 @@ export default function MetasPage() {
         </div>
       </PixelCard>
 
-      {/* View Toggle: Lista de Missões | Mapa de Missões */}
-      <div role="tablist" aria-label="Modo de visualização das metas" className="grid grid-cols-2 gap-2">
+      {/* Sub-tabs: Sonhos & Reserva | Dívidas | Mapa | Juros Compostos */}
+      <div
+        role="tablist"
+        aria-label="Seções de metas"
+        className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+      >
         {(
           [
-            { id: "list", label: "Lista de Missões", icon: "scroll" },
-            { id: "map", label: "Mapa de Missões", icon: "crown" },
-          ] as const
+            {
+              id: "savings" as const,
+              label: "Sonhos & Reserva",
+              icon: "target" as PixelIconName,
+              count: savingsGoals.length,
+            },
+            {
+              id: "debts" as const,
+              label: "Dívidas",
+              icon: "dragon" as PixelIconName,
+              count: debtGoals.length,
+            },
+            {
+              id: "map" as const,
+              label: "Mapa",
+              icon: "crown" as PixelIconName,
+              count: null,
+            },
+            {
+              id: "compound" as const,
+              label: "Juros Compostos",
+              icon: "chart" as PixelIconName,
+              count: null,
+            },
+          ]
         ).map((tab) => {
-          const active = viewMode === tab.id;
+          const active = activeTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setViewMode(tab.id)}
-              className="min-h-[44px] px-3 py-2 flex items-center justify-center gap-2 text-xs font-bold cursor-pointer pixel-press"
+              onClick={() => setActiveTab(tab.id)}
+              className="min-h-[44px] px-2.5 py-2 flex items-center justify-center gap-1.5 text-xs font-bold cursor-pointer pixel-press"
               style={{
                 backgroundColor: active
                   ? "var(--fin-primary, #EC4899)"
@@ -652,27 +822,707 @@ export default function MetasPage() {
                 boxShadow: active ? "none" : "var(--fin-shadow, 4px 4px 0px #111827)",
               }}
             >
-              <PixelIcon name={tab.icon} size={16} />
-              <span>{tab.label}</span>
+              <PixelIcon name={tab.icon} size={15} className="shrink-0" />
+              <span className="truncate">{tab.label}</span>
+              {tab.count !== null && tab.count > 0 ? (
+                <span
+                  className="px-1.5 py-0.5 text-[10px] font-bold tabular-nums shrink-0"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--fin-surface, #FFFFFF)"
+                      : "var(--fin-surface-alt, #FEF3C7)",
+                    color: "var(--fin-text, #111827)",
+                    border: "1.5px solid var(--fin-border, #111827)",
+                  }}
+                >
+                  {tab.count}
+                </span>
+              ) : null}
             </button>
           );
         })}
       </div>
 
-      {/* Empty State */}
-      {state.goals.length === 0 ? (
+      {/* TAB 1: SONHOS & RESERVA */}
+      {activeTab === "savings" ? (
+        <div className="space-y-4">
+          {/* Automatic Emergency Fund Card */}
+          <PixelCard
+            padding="md"
+            className="space-y-3"
+            style={{
+              borderColor: "var(--fin-income-color, #15803D)",
+            }}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div
+                  className="h-11 w-11 flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor:
+                      "color-mix(in srgb, var(--fin-income-color, #15803D) 18%, var(--fin-surface, #FFFFFF))",
+                    border: "2px solid var(--fin-border, #111827)",
+                    borderRadius: "var(--fin-border-radius, 6px)",
+                  }}
+                >
+                  <PixelIcon name="shield" size={24} color="var(--fin-income-color, #15803D)" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <h2
+                      className="text-base font-bold leading-tight"
+                      style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                    >
+                      Sua Reserva de Emergência
+                    </h2>
+                    <PixelBadge variant="income" icon="gem">
+                      {emergencyMonths} meses
+                    </PixelBadge>
+                  </div>
+                  <p className="text-xs font-bold mt-1" style={{ color: "var(--fin-income-color, #15803D)" }}>
+                    Você já tem{" "}
+                    {Number.isInteger(emergencyMonthsCovered)
+                      ? emergencyMonthsCovered
+                      : emergencyMonthsCovered.toFixed(1).replace(".", ",")}{" "}
+                    {emergencyMonthsCovered === 1 ? "mês" : "meses"} de paz
+                  </p>
+                </div>
+              </div>
+
+              {/* 3 meses | 6 meses Toggle */}
+              <div className="grid grid-cols-2 gap-1.5 shrink-0">
+                {([3, 6] as const).map((m) => {
+                  const active = emergencyMonths === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setEmergencyMonths(m)}
+                      className="min-h-[36px] px-2.5 py-1 text-xs font-bold cursor-pointer"
+                      style={{
+                        backgroundColor: active
+                          ? "var(--fin-income-color, #15803D)"
+                          : "var(--fin-surface, #FFFFFF)",
+                        color: active ? "#FFFFFF" : "var(--fin-text, #111827)",
+                        border: "2px solid var(--fin-border, #111827)",
+                        borderRadius: "var(--fin-border-radius, 6px)",
+                      }}
+                    >
+                      {m} meses
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <PixelBar
+              icon="shield"
+              label={`${formatBRL(emergencyCurrentCents, { hide })} / ${formatBRL(emergencyTarget.targetCents, { hide })}`}
+              rightLabel={`${emergencyProgressPercent}%`}
+              value={emergencyProgressPercent}
+              max={100}
+              color="var(--fin-income-color, #15803D)"
+              segments={10}
+              height={18}
+            />
+
+            <div
+              className="grid grid-cols-2 gap-2 p-2.5 text-xs"
+              style={{
+                backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                border: "2px solid var(--fin-border, #111827)",
+                borderRadius: "var(--fin-border-radius, 6px)",
+              }}
+            >
+              <div>
+                <p className="text-[10px] font-bold uppercase" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                  Custo médio mensal
+                </p>
+                <p className="font-bold tabular-nums mt-0.5">
+                  {formatBRL(emergencyTarget.avgMonthlyExpenseCents, { hide })}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                  Alvo ({emergencyMonths}x gastos)
+                </p>
+                <p
+                  className="font-bold tabular-nums mt-0.5"
+                  style={{ color: "var(--fin-income-color, #15803D)" }}
+                >
+                  {formatBRL(emergencyTarget.targetCents, { hide })}
+                </p>
+              </div>
+            </div>
+
+            <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+              {emergencyGoal
+                ? `Acompanhando sua meta "${emergencyGoal.name}".`
+                : "Calculado automaticamente a partir do seu saldo em poupança/investimentos e média real de gastos."}
+            </p>
+
+            {!emergencyGoal ? (
+              <PixelButton
+                variant="primary"
+                size="md"
+                icon="gem"
+                fullWidth
+                loading={creatingEmergency}
+                onClick={() => void handleCreateEmergencyGoal()}
+              >
+                Criar Meta de Reserva
+              </PixelButton>
+            ) : (
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                icon="coin"
+                fullWidth
+                onClick={() => openContribModal(emergencyGoal)}
+              >
+                Reforçar Reserva de Emergência
+              </PixelButton>
+            )}
+          </PixelCard>
+
+          {/* Savings Goals List or Empty State */}
+          {savingsGoals.length === 0 ? (
+            <PixelCard padding="lg" className="text-center space-y-3">
+              <div className="flex justify-center">
+                <PixelIcon name="chest" size={36} color="var(--fin-primary, #EC4899)" />
+              </div>
+              <h2
+                className="text-lg font-bold"
+                style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+              >
+                Nenhum sonho cadastrado ainda
+              </h2>
+              <p className="text-xs max-w-sm mx-auto" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Crie sua reserva de emergência acima com 1 toque ou cadastre um novo objetivo como viagem, curso ou negócio próprio.
+              </p>
+              <div className="pt-1">
+                <PixelButton
+                  variant="primary"
+                  size="md"
+                  icon="plus"
+                  onClick={() => {
+                    resetCreateForm();
+                    setKind("savings");
+                    setCreateOpen(true);
+                  }}
+                >
+                  {copy.newGoalOrDebt}
+                </PixelButton>
+              </div>
+            </PixelCard>
+          ) : (
+            <div className="space-y-4">
+              {savingsGoals.map((goal) => {
+                const plan = calculateGoalPlan({
+                  targetCents: goal.target_cents,
+                  currentCents: goal.current_cents,
+                  deadlineISO: goal.deadline,
+                  monthlyYieldRate: goal.monthly_yield_rate,
+                  todayISO,
+                });
+                const claimableChests = checkMilestoneChests(
+                  plan.progressPercent,
+                  goal.claimed_milestones
+                );
+                const linkedAccount = goal.linked_account_id
+                  ? accountMap.get(goal.linked_account_id)
+                  : undefined;
+                const schedule = calculateGoalScheduleStatus({
+                  targetCents: goal.target_cents,
+                  currentCents: goal.current_cents,
+                  createdAtISO: goal.created_at,
+                  deadlineISO: goal.deadline,
+                  todayISO,
+                });
+                const whatIfOpen = Boolean(expandedWhatIfIds[goal.id]);
+
+                return (
+                  <PixelCard key={goal.id} padding="md" className="space-y-3">
+                    {/* Top Header */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div
+                          className="h-12 w-12 flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: `color-mix(in srgb, ${goal.color} 22%, var(--fin-surface, #FFFFFF))`,
+                            border: "2px solid var(--fin-border, #111827)",
+                            borderRadius: "var(--fin-border-radius, 6px)",
+                          }}
+                        >
+                          <PixelIcon
+                            name={(goal.sprite as PixelIconName) || "target"}
+                            size={26}
+                            color={goal.color}
+                          />
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <PixelBadge
+                              variant={
+                                goal.priority === "high"
+                                  ? "warning"
+                                  : goal.priority === "medium"
+                                    ? "accent"
+                                    : "muted"
+                              }
+                            >
+                              Prioridade {getPriorityLabel(goal.priority)}
+                            </PixelBadge>
+                            <PixelBadge
+                              variant={
+                                schedule.status === "ahead"
+                                  ? "income"
+                                  : schedule.status === "behind"
+                                    ? "expense"
+                                    : "accent"
+                              }
+                              icon={
+                                schedule.status === "ahead"
+                                  ? "sparkle"
+                                  : schedule.status === "behind"
+                                    ? "alert"
+                                    : "check"
+                              }
+                            >
+                              {schedule.label}
+                            </PixelBadge>
+                            {linkedAccount ? (
+                              <PixelBadge variant="muted" icon="bank">
+                                {linkedAccount.name}
+                              </PixelBadge>
+                            ) : null}
+                          </div>
+
+                          <h2
+                            className="text-base sm:text-lg font-bold leading-tight mt-1 truncate"
+                            style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                          >
+                            {goal.name}
+                          </h2>
+                          <p className="text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                            Prazo: {formatDatePtBr(goal.deadline)} ({plan.monthsRemaining}{" "}
+                            {plan.monthsRemaining === 1 ? "mês" : "meses"} restantes)
+                          </p>
+                        </div>
+                      </div>
+
+                      <PixelButton
+                        variant="ghost"
+                        size="sm"
+                        icon="trash"
+                        aria-label={`Remover meta ${goal.name}`}
+                        onClick={() => void deleteGoal(goal.id)}
+                      />
+                    </div>
+
+                    {/* Progress Bar */}
+                    <PixelBar
+                      icon="star"
+                      label={`${formatBRL(goal.current_cents, { hide })} / ${formatBRL(goal.target_cents, { hide })}`}
+                      rightLabel={`${plan.progressPercent}%`}
+                      value={plan.progressPercent}
+                      max={100}
+                      color={goal.color}
+                      segments={10}
+                      height={20}
+                    />
+
+                    {/* Monthly Plan: Sem rendimento vs Com rendimento */}
+                    {!plan.isCompleted ? (
+                      <div
+                        className="p-3 space-y-1.5 text-xs"
+                        style={{
+                          backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                          border: "2px solid var(--fin-border, #111827)",
+                          borderRadius: "var(--fin-border-radius, 6px)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                            Sem rendimento:
+                          </span>
+                          <span className="font-bold tabular-nums">
+                            {formatBRL(plan.simpleMonthlyCents, { hide })}/mês
+                          </span>
+                        </div>
+
+                        {goal.monthly_yield_rate > 0 ? (
+                          <div
+                            className="flex flex-wrap items-center justify-between gap-1 pt-1.5"
+                            style={{
+                              borderTop: "1px dashed var(--fin-border, #111827)",
+                            }}
+                          >
+                            <span className="font-bold" style={{ color: "var(--fin-income-color, #15803D)" }}>
+                              Com rendimento ({formatRatePercent(goal.monthly_yield_rate)}% a.m.):
+                            </span>
+                            <span
+                              className="font-bold tabular-nums"
+                              style={{ color: "var(--fin-income-color, #15803D)" }}
+                            >
+                              {formatBRL(plan.compoundMonthlyCents, { hide })}/mês
+                              {plan.yieldSavingsCents > 0
+                                ? ` — economia de ${formatBRL(plan.yieldSavingsCents, { hide })}!`
+                                : ""}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div
+                        className="p-2.5 flex items-center gap-2 text-xs font-bold"
+                        style={{
+                          backgroundColor: "color-mix(in srgb, var(--fin-income-color, #15803D) 16%, var(--fin-surface, #FFFFFF))",
+                          color: "var(--fin-income-color, #15803D)",
+                          border: "2px solid var(--fin-income-color, #15803D)",
+                        }}
+                      >
+                        <PixelIcon name="trophy" size={16} />
+                        <span>Meta concluída! Parabéns pela conquista!</span>
+                      </div>
+                    )}
+
+                    {/* Milestones Chest Strip + Claimable Glowing Buttons */}
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {GOAL_MILESTONES.map((m) => {
+                          const claimed = goal.claimed_milestones.includes(m);
+                          const ready = claimableChests.includes(m);
+                          return (
+                            <div
+                              key={m}
+                              className="py-1.5 px-1 flex items-center justify-center gap-1 text-[11px] font-bold"
+                              style={{
+                                backgroundColor: claimed
+                                  ? "color-mix(in srgb, var(--fin-income-color, #15803D) 16%, var(--fin-surface, #FFFFFF))"
+                                  : ready
+                                    ? "var(--fin-secondary, #FDE68A)"
+                                    : "var(--fin-surface, #FFFFFF)",
+                                border: "2px solid var(--fin-border, #111827)",
+                                opacity: claimed || ready ? 1 : 0.55,
+                              }}
+                            >
+                              <PixelIcon
+                                name={claimed ? "check" : ready ? "chest" : "lock"}
+                                size={12}
+                                color={
+                                  claimed
+                                    ? "var(--fin-income-color, #15803D)"
+                                    : ready
+                                      ? "#D97706"
+                                      : undefined
+                                }
+                              />
+                              <span>{m}%</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {claimableChests.length > 0 ? (
+                        <div className="flex flex-wrap gap-2">
+                          {claimableChests.map((m) => (
+                            <PixelButton
+                              key={m}
+                              variant="secondary"
+                              size="sm"
+                              icon="chest"
+                              fullWidth
+                              className="animate-hp-pulse"
+                              onClick={() => void claimGoalMilestone(goal.id, m)}
+                            >
+                              Abrir Baú {m}%! (+40 XP &amp; Prêmio)
+                            </PixelButton>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {/* Interactive "E se...?" Drawer */}
+                    {!plan.isCompleted ? (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => toggleWhatIf(goal.id)}
+                          aria-expanded={whatIfOpen}
+                          className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between text-xs font-bold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--fin-surface, #FFFFFF)",
+                            border: "2px dashed var(--fin-border, #111827)",
+                            borderRadius: "var(--fin-border-radius, 6px)",
+                          }}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <PixelIcon name="sliders" size={14} color="var(--fin-accent, #7C3AED)" />
+                            <span>E se...? (Simular prazo ou aporte)</span>
+                          </span>
+                          <PixelIcon
+                            name="chevron-right"
+                            size={14}
+                            className={clsx("transition-transform", whatIfOpen && "rotate-90")}
+                          />
+                        </button>
+
+                        {whatIfOpen ? (
+                          <div className="mt-2">
+                            <WhatIfDrawer
+                              goal={goal}
+                              todayISO={todayISO}
+                              currentMonthKey={currentMonthKey}
+                              hide={hide}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* Big Contribute CTA */}
+                    <PixelButton
+                      variant={plan.isCompleted ? "secondary" : "primary"}
+                      size="md"
+                      icon={plan.isCompleted ? "trophy" : "coin"}
+                      fullWidth
+                      onClick={() => openContribModal(goal)}
+                    >
+                      {plan.isCompleted ? "Adicionar Aporte Extra" : "Fazer Aporte"}
+                    </PixelButton>
+                  </PixelCard>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* TAB 2: DÍVIDAS */}
+      {activeTab === "debts" ? (
+        <div className="space-y-4">
+          {debtGoals.length === 0 ? (
+            <PixelCard padding="lg" className="text-center space-y-3">
+              <div className="flex justify-center">
+                <PixelIcon name="shield" size={36} color="var(--fin-income-color, #15803D)" />
+              </div>
+              <h2
+                className="text-lg font-bold"
+                style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+              >
+                Nenhuma dívida ativa!
+              </h2>
+              <p className="text-xs max-w-sm mx-auto" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Se quiser acompanhar e quitar um parcelamento, empréstimo ou cartão atrasado, cadastre aqui para controlar cada pagamento.
+              </p>
+              <div className="pt-1">
+                <PixelButton
+                  variant="danger"
+                  size="md"
+                  icon="plus"
+                  onClick={() => {
+                    resetCreateForm();
+                    setKind("debt_boss");
+                    setSprite("dragon");
+                    setColor("#EF4444");
+                    setCreateOpen(true);
+                  }}
+                >
+                  Cadastrar {copy.debtBadge}
+                </PixelButton>
+              </div>
+            </PixelCard>
+          ) : (
+            <>
+              <PixelCard padding="sm" variant="alt">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <PixelIcon name="dragon" size={18} color="var(--fin-hp-color, #DC2626)" />
+                    <span className="font-bold">Total restante em dívidas</span>
+                  </div>
+                  <span
+                    className="text-base font-bold tabular-nums"
+                    style={{
+                      fontFamily: "var(--fin-font-heading, monospace)",
+                      color: "var(--fin-expense-color, #B91C1C)",
+                    }}
+                  >
+                    {formatBRL(totalDebtRemainingCents, { hide })}
+                  </span>
+                </div>
+              </PixelCard>
+
+              <div className="space-y-4">
+                {debtGoals.map((goal) => {
+                  const plan = calculateGoalPlan({
+                    targetCents: goal.target_cents,
+                    currentCents: goal.current_cents,
+                    deadlineISO: goal.deadline,
+                    monthlyYieldRate: goal.monthly_yield_rate,
+                    todayISO,
+                  });
+                  const claimableChests = checkMilestoneChests(
+                    plan.progressPercent,
+                    goal.claimed_milestones
+                  );
+                  const boss = calculateDebtBossStatus({
+                    targetCents: goal.target_cents,
+                    paidCents: goal.current_cents,
+                  });
+                  const phaseInfo = getBossPhaseInfo(boss.phase);
+
+                  return (
+                    <PixelCard
+                      key={goal.id}
+                      padding="md"
+                      className="space-y-3"
+                      style={{
+                        borderColor: boss.defeated
+                          ? "var(--fin-income-color, #15803D)"
+                          : "var(--fin-hp-color, #DC2626)",
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div
+                            className={clsx(
+                              "h-12 w-12 flex items-center justify-center shrink-0",
+                              !boss.defeated && "animate-float-pixel"
+                            )}
+                            style={{
+                              backgroundColor: boss.defeated
+                                ? "color-mix(in srgb, var(--fin-income-color, #15803D) 18%, var(--fin-surface, #FFFFFF))"
+                                : "color-mix(in srgb, var(--fin-hp-color, #DC2626) 18%, var(--fin-surface, #FFFFFF))",
+                              border: "2px solid var(--fin-border, #111827)",
+                              borderRadius: "var(--fin-border-radius, 6px)",
+                            }}
+                          >
+                            <PixelIcon
+                              name={(goal.sprite as PixelIconName) || "dragon"}
+                              size={26}
+                              color={phaseInfo.color}
+                            />
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <PixelBadge variant={phaseInfo.variant} icon="dragon">
+                                {copy.debtBadge} • {phaseInfo.label}
+                              </PixelBadge>
+                              <PixelBadge variant="muted">
+                                Prioridade {getPriorityLabel(goal.priority)}
+                              </PixelBadge>
+                            </div>
+                            <h2
+                              className="text-base sm:text-lg font-bold leading-tight mt-1 truncate"
+                              style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                            >
+                              {goal.name}
+                            </h2>
+                            <p className="text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                              Prazo: {formatDatePtBr(goal.deadline)} • Quitado:{" "}
+                              {formatBRL(goal.current_cents, { hide })} de{" "}
+                              {formatBRL(goal.target_cents, { hide })}
+                            </p>
+                          </div>
+                        </div>
+
+                        <PixelButton
+                          variant="ghost"
+                          size="sm"
+                          icon="trash"
+                          aria-label={`Remover dívida ${goal.name}`}
+                          onClick={() => void deleteGoal(goal.id)}
+                        />
+                      </div>
+
+                      {/* Debt Remaining Bar */}
+                      <PixelBar
+                        icon="heart"
+                        label={boss.defeated ? `${copy.debtBadge.toUpperCase()} QUITADA!` : copy.debtBarLabel}
+                        rightLabel={
+                          boss.defeated
+                            ? "0% restante"
+                            : `${boss.hpPercent}% • Falta ${formatBRL(boss.hpRemainingCents, { hide })}`
+                        }
+                        value={boss.hpPercent}
+                        max={100}
+                        color={phaseInfo.color}
+                        pulse={boss.phase === "critical" || boss.phase === "enraged"}
+                        segments={12}
+                        height={20}
+                      />
+
+                      {/* Monthly payment suggestion */}
+                      {!boss.defeated ? (
+                        <div
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                          style={{
+                            backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                            border: "2px solid var(--fin-border, #111827)",
+                          }}
+                        >
+                          <span className="font-semibold">Pagamento mensal sugerido:</span>
+                          <span className="font-bold tabular-nums" style={{ color: "var(--fin-expense-color, #B91C1C)" }}>
+                            {formatBRL(plan.simpleMonthlyCents, { hide })}/mês ({plan.monthsRemaining}m)
+                          </span>
+                        </div>
+                      ) : null}
+
+                      {/* Claimable Milestone Chests */}
+                      {claimableChests.length > 0 ? (
+                        <div className="flex flex-wrap gap-2">
+                          {claimableChests.map((m) => (
+                            <PixelButton
+                              key={m}
+                              variant="secondary"
+                              size="sm"
+                              icon="chest"
+                              className="animate-hp-pulse"
+                              onClick={() => void claimGoalMilestone(goal.id, m)}
+                            >
+                              Abrir Baú {m}%!
+                            </PixelButton>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {/* Pay Debt CTA */}
+                      <PixelButton
+                        variant={boss.defeated ? "secondary" : "danger"}
+                        size="md"
+                        icon={boss.defeated ? "trophy" : "sword"}
+                        fullWidth
+                        disabled={boss.defeated}
+                        onClick={() => openContribModal(goal)}
+                      >
+                        {boss.defeated ? `${copy.debtBadge} Quitado!` : copy.payDebtAction}
+                      </PixelButton>
+                    </PixelCard>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {/* TAB 3: MAPA (RPG WINDING QUEST MAP) */}
+      {activeTab === "map" && state.goals.length === 0 ? (
         <PixelCard padding="lg" className="text-center space-y-3">
           <div className="flex justify-center">
-            <PixelIcon name="chest" size={36} color="var(--fin-primary, #EC4899)" />
+            <PixelIcon name="crown" size={36} color="#D97706" />
           </div>
           <h2
             className="text-lg font-bold"
             style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
           >
-            Nenhuma missão ativa ainda
+            Seu mapa ainda está vazio
           </h2>
           <p className="text-xs max-w-sm mx-auto" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-            Crie sua primeira meta (como reserva de emergência, abrir uma loja ou viagem) ou invoque um Chefão de Dívida para derrotar!
+            Crie sua primeira meta ou dívida para ver sua trilha até a liberdade financeira.
           </p>
           <div className="pt-1">
             <PixelButton
@@ -684,440 +1534,12 @@ export default function MetasPage() {
                 setCreateOpen(true);
               }}
             >
-              Criar Primeira Missão
+              {copy.newGoalOrDebt}
             </PixelButton>
           </div>
         </PixelCard>
       ) : null}
-
-      {/* VIEW 1: LISTA DE MISSÕES */}
-      {viewMode === "list" && state.goals.length > 0 ? (
-        <div className="space-y-4">
-          {state.goals.map((goal) => {
-            const plan = calculateGoalPlan({
-              targetCents: goal.target_cents,
-              currentCents: goal.current_cents,
-              deadlineISO: goal.deadline,
-              monthlyYieldRate: goal.monthly_yield_rate,
-              todayISO,
-            });
-            const claimableChests = checkMilestoneChests(
-              plan.progressPercent,
-              goal.claimed_milestones
-            );
-            const linkedAccount = goal.linked_account_id
-              ? accountMap.get(goal.linked_account_id)
-              : undefined;
-
-            // DEBT BOSS CARD
-            if (goal.kind === "debt_boss") {
-              const boss = calculateDebtBossStatus({
-                targetCents: goal.target_cents,
-                paidCents: goal.current_cents,
-              });
-              const phaseInfo = getBossPhaseInfo(boss.phase);
-
-              return (
-                <PixelCard
-                  key={goal.id}
-                  padding="md"
-                  className="space-y-3"
-                  style={{
-                    borderColor: boss.defeated
-                      ? "var(--fin-income-color, #15803D)"
-                      : "var(--fin-hp-color, #DC2626)",
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-3 min-w-0">
-                      <div
-                        className={clsx(
-                          "h-12 w-12 flex items-center justify-center shrink-0",
-                          !boss.defeated && "animate-float-pixel"
-                        )}
-                        style={{
-                          backgroundColor: boss.defeated
-                            ? "color-mix(in srgb, var(--fin-income-color, #15803D) 18%, var(--fin-surface, #FFFFFF))"
-                            : "color-mix(in srgb, var(--fin-hp-color, #DC2626) 18%, var(--fin-surface, #FFFFFF))",
-                          border: "2px solid var(--fin-border, #111827)",
-                          borderRadius: "var(--fin-border-radius, 6px)",
-                        }}
-                      >
-                        <PixelIcon
-                          name={(goal.sprite as PixelIconName) || "dragon"}
-                          size={26}
-                          color={phaseInfo.color}
-                        />
-                      </div>
-
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <PixelBadge variant={phaseInfo.variant} icon="dragon">
-                            Chefão • {phaseInfo.label}
-                          </PixelBadge>
-                          <PixelBadge variant="muted">
-                            Prioridade {getPriorityLabel(goal.priority)}
-                          </PixelBadge>
-                        </div>
-                        <h2
-                          className="text-base sm:text-lg font-bold leading-tight mt-1 truncate"
-                          style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
-                        >
-                          {goal.name}
-                        </h2>
-                        <p className="text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                          Prazo: {formatDatePtBr(goal.deadline)} • Quitado:{" "}
-                          {formatBRL(goal.current_cents, { hide })} de{" "}
-                          {formatBRL(goal.target_cents, { hide })}
-                        </p>
-                      </div>
-                    </div>
-
-                    <PixelButton
-                      variant="ghost"
-                      size="sm"
-                      icon="trash"
-                      aria-label={`Remover chefão ${goal.name}`}
-                      onClick={() => void deleteGoal(goal.id)}
-                    />
-                  </div>
-
-                  {/* Boss HP Bar */}
-                  <PixelBar
-                    icon="heart"
-                    label={boss.defeated ? "CHEFÃO DERROTADO!" : "HP do Chefão (Dívida Restante)"}
-                    rightLabel={
-                      boss.defeated
-                        ? "0% HP"
-                        : `${boss.hpPercent}% • Falta ${formatBRL(boss.hpRemainingCents, { hide })}`
-                    }
-                    value={boss.hpPercent}
-                    max={100}
-                    color={phaseInfo.color}
-                    pulse={boss.phase === "critical" || boss.phase === "enraged"}
-                    segments={12}
-                    height={20}
-                  />
-
-                  {/* Monthly attack suggestion */}
-                  {!boss.defeated ? (
-                    <div
-                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                      style={{
-                        backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                        border: "2px solid var(--fin-border, #111827)",
-                      }}
-                    >
-                      <span className="font-semibold">Dano mensal recomendado:</span>
-                      <span className="font-bold tabular-nums" style={{ color: "var(--fin-expense-color, #B91C1C)" }}>
-                        {formatBRL(plan.simpleMonthlyCents, { hide })}/mês ({plan.monthsRemaining}m)
-                      </span>
-                    </div>
-                  ) : null}
-
-                  {/* Claimable Milestone Chests */}
-                  {claimableChests.length > 0 ? (
-                    <div className="flex flex-wrap gap-2">
-                      {claimableChests.map((m) => (
-                        <PixelButton
-                          key={m}
-                          variant="secondary"
-                          size="sm"
-                          icon="chest"
-                          className="animate-hp-pulse"
-                          onClick={() => void claimGoalMilestone(goal.id, m)}
-                        >
-                          Abrir Baú {m}%!
-                        </PixelButton>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  {/* Boss Attack CTA */}
-                  <PixelButton
-                    variant={boss.defeated ? "secondary" : "danger"}
-                    size="md"
-                    icon={boss.defeated ? "trophy" : "sword"}
-                    fullWidth
-                    disabled={boss.defeated}
-                    onClick={() => openContribModal(goal)}
-                  >
-                    {boss.defeated ? "Chefão Quitado!" : "Atacar Chefão (Pagar)"}
-                  </PixelButton>
-                </PixelCard>
-              );
-            }
-
-            // SAVINGS GOAL CARD
-            const schedule = calculateGoalScheduleStatus({
-              targetCents: goal.target_cents,
-              currentCents: goal.current_cents,
-              createdAtISO: goal.created_at,
-              deadlineISO: goal.deadline,
-              todayISO,
-            });
-
-            const whatIfOpen = Boolean(expandedWhatIfIds[goal.id]);
-
-            return (
-              <PixelCard key={goal.id} padding="md" className="space-y-3">
-                {/* Top Header */}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-start gap-3 min-w-0">
-                    <div
-                      className="h-12 w-12 flex items-center justify-center shrink-0"
-                      style={{
-                        backgroundColor: `color-mix(in srgb, ${goal.color} 22%, var(--fin-surface, #FFFFFF))`,
-                        border: "2px solid var(--fin-border, #111827)",
-                        borderRadius: "var(--fin-border-radius, 6px)",
-                      }}
-                    >
-                      <PixelIcon
-                        name={(goal.sprite as PixelIconName) || "target"}
-                        size={26}
-                        color={goal.color}
-                      />
-                    </div>
-
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <PixelBadge
-                          variant={
-                            goal.priority === "high"
-                              ? "warning"
-                              : goal.priority === "medium"
-                                ? "accent"
-                                : "muted"
-                          }
-                        >
-                          Prioridade {getPriorityLabel(goal.priority)}
-                        </PixelBadge>
-                        <PixelBadge
-                          variant={
-                            schedule.status === "ahead"
-                              ? "income"
-                              : schedule.status === "behind"
-                                ? "expense"
-                                : "accent"
-                          }
-                          icon={
-                            schedule.status === "ahead"
-                              ? "sparkle"
-                              : schedule.status === "behind"
-                                ? "alert"
-                                : "check"
-                          }
-                        >
-                          {schedule.label}
-                        </PixelBadge>
-                        {linkedAccount ? (
-                          <PixelBadge variant="muted" icon="bank">
-                            {linkedAccount.name}
-                          </PixelBadge>
-                        ) : null}
-                      </div>
-
-                      <h2
-                        className="text-base sm:text-lg font-bold leading-tight mt-1 truncate"
-                        style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
-                      >
-                        {goal.name}
-                      </h2>
-                      <p className="text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                        Prazo: {formatDatePtBr(goal.deadline)} ({plan.monthsRemaining}{" "}
-                        {plan.monthsRemaining === 1 ? "mês" : "meses"} restantes)
-                      </p>
-                    </div>
-                  </div>
-
-                  <PixelButton
-                    variant="ghost"
-                    size="sm"
-                    icon="trash"
-                    aria-label={`Remover meta ${goal.name}`}
-                    onClick={() => void deleteGoal(goal.id)}
-                  />
-                </div>
-
-                {/* Progress Bar */}
-                <PixelBar
-                  icon="star"
-                  label={`${formatBRL(goal.current_cents, { hide })} / ${formatBRL(goal.target_cents, { hide })}`}
-                  rightLabel={`${plan.progressPercent}%`}
-                  value={plan.progressPercent}
-                  max={100}
-                  color={goal.color}
-                  segments={10}
-                  height={20}
-                />
-
-                {/* Monthly Plan: Sem rendimento vs Com rendimento */}
-                {!plan.isCompleted ? (
-                  <div
-                    className="p-3 space-y-1.5 text-xs"
-                    style={{
-                      backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                      border: "2px solid var(--fin-border, #111827)",
-                      borderRadius: "var(--fin-border-radius, 6px)",
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                        Sem rendimento:
-                      </span>
-                      <span className="font-bold tabular-nums">
-                        {formatBRL(plan.simpleMonthlyCents, { hide })}/mês
-                      </span>
-                    </div>
-
-                    {goal.monthly_yield_rate > 0 ? (
-                      <div
-                        className="flex flex-wrap items-center justify-between gap-1 pt-1.5"
-                        style={{
-                          borderTop: "1px dashed var(--fin-border, #111827)",
-                        }}
-                      >
-                        <span className="font-bold" style={{ color: "var(--fin-income-color, #15803D)" }}>
-                          Com rendimento ({formatRatePercent(goal.monthly_yield_rate)}% a.m.):
-                        </span>
-                        <span
-                          className="font-bold tabular-nums"
-                          style={{ color: "var(--fin-income-color, #15803D)" }}
-                        >
-                          {formatBRL(plan.compoundMonthlyCents, { hide })}/mês
-                          {plan.yieldSavingsCents > 0
-                            ? ` — economia de ${formatBRL(plan.yieldSavingsCents, { hide })}!`
-                            : ""}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div
-                    className="p-2.5 flex items-center gap-2 text-xs font-bold"
-                    style={{
-                      backgroundColor: "color-mix(in srgb, var(--fin-income-color, #15803D) 16%, var(--fin-surface, #FFFFFF))",
-                      color: "var(--fin-income-color, #15803D)",
-                      border: "2px solid var(--fin-income-color, #15803D)",
-                    }}
-                  >
-                    <PixelIcon name="trophy" size={16} />
-                    <span>Missão concluída! Parabéns pela conquista!</span>
-                  </div>
-                )}
-
-                {/* Milestones Chest Strip + Claimable Glowing Buttons */}
-                <div className="space-y-2">
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {GOAL_MILESTONES.map((m) => {
-                      const claimed = goal.claimed_milestones.includes(m);
-                      const ready = claimableChests.includes(m);
-                      return (
-                        <div
-                          key={m}
-                          className="py-1.5 px-1 flex items-center justify-center gap-1 text-[11px] font-bold"
-                          style={{
-                            backgroundColor: claimed
-                              ? "color-mix(in srgb, var(--fin-income-color, #15803D) 16%, var(--fin-surface, #FFFFFF))"
-                              : ready
-                                ? "var(--fin-secondary, #FDE68A)"
-                                : "var(--fin-surface, #FFFFFF)",
-                            border: "2px solid var(--fin-border, #111827)",
-                            opacity: claimed || ready ? 1 : 0.55,
-                          }}
-                        >
-                          <PixelIcon
-                            name={claimed ? "check" : ready ? "chest" : "lock"}
-                            size={12}
-                            color={
-                              claimed
-                                ? "var(--fin-income-color, #15803D)"
-                                : ready
-                                  ? "#D97706"
-                                  : undefined
-                            }
-                          />
-                          <span>{m}%</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {claimableChests.length > 0 ? (
-                    <div className="flex flex-wrap gap-2">
-                      {claimableChests.map((m) => (
-                        <PixelButton
-                          key={m}
-                          variant="secondary"
-                          size="sm"
-                          icon="chest"
-                          fullWidth
-                          className="animate-hp-pulse"
-                          onClick={() => void claimGoalMilestone(goal.id, m)}
-                        >
-                          Abrir Baú {m}%! (+40 XP &amp; Prêmio)
-                        </PixelButton>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-
-                {/* Interactive "E se...?" Drawer */}
-                {!plan.isCompleted ? (
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => toggleWhatIf(goal.id)}
-                      aria-expanded={whatIfOpen}
-                      className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between text-xs font-bold cursor-pointer"
-                      style={{
-                        backgroundColor: "var(--fin-surface, #FFFFFF)",
-                        border: "2px dashed var(--fin-border, #111827)",
-                        borderRadius: "var(--fin-border-radius, 6px)",
-                      }}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <PixelIcon name="sliders" size={14} color="var(--fin-accent, #7C3AED)" />
-                        <span>E se...? (Simular prazo ou aporte)</span>
-                      </span>
-                      <PixelIcon
-                        name="chevron-right"
-                        size={14}
-                        className={clsx("transition-transform", whatIfOpen && "rotate-90")}
-                      />
-                    </button>
-
-                    {whatIfOpen ? (
-                      <div className="mt-2">
-                        <WhatIfDrawer
-                          goal={goal}
-                          todayISO={todayISO}
-                          currentMonthKey={currentMonthKey}
-                          hide={hide}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {/* Big Contribute CTA */}
-                <PixelButton
-                  variant={plan.isCompleted ? "secondary" : "primary"}
-                  size="md"
-                  icon={plan.isCompleted ? "trophy" : "coin"}
-                  fullWidth
-                  onClick={() => openContribModal(goal)}
-                >
-                  {plan.isCompleted ? "Adicionar Aporte Extra" : "Fazer Aporte"}
-                </PixelButton>
-              </PixelCard>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {/* VIEW 2: MAPA DE MISSÕES (RPG WINDING QUEST MAP) */}
-      {viewMode === "map" && state.goals.length > 0 ? (
+      {activeTab === "map" && state.goals.length > 0 ? (
         <PixelCard padding="md" className="space-y-4 overflow-hidden">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -1238,7 +1660,7 @@ export default function MetasPage() {
                             </span>
                             <div className="min-w-0">
                               <p className="text-[10px] font-bold uppercase tracking-wider" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                                {isBoss ? `Fase ${idx + 1} • Chefão` : `Fase ${idx + 1} • Missão`}
+                                {isBoss ? `Fase ${idx + 1} • ${copy.debtBadge}` : `Fase ${idx + 1} • Meta`}
                               </p>
                               <p
                                 className="text-sm font-bold truncate"
@@ -1261,10 +1683,10 @@ export default function MetasPage() {
                           value={isBoss && boss ? boss.hpPercent : plan.progressPercent}
                           max={100}
                           color={isBoss ? "var(--fin-hp-color, #DC2626)" : goal.color}
-                          label={isBoss ? "HP do Chefão" : "Progresso"}
+                          label={isBoss ? copy.debtBarLabel : "Progresso"}
                           rightLabel={
                             isBoss && boss
-                              ? `${boss.hpPercent}% HP`
+                              ? `${boss.hpPercent}%`
                               : `${plan.progressPercent}%`
                           }
                           segments={8}
@@ -1285,7 +1707,7 @@ export default function MetasPage() {
                               {plan.isCompleted
                                 ? "Concluída"
                                 : isBoss
-                                  ? "Atacar"
+                                  ? copy.payDebtAction
                                   : "Aportar"}
                             </PixelBadge>
                           )}
@@ -1315,11 +1737,214 @@ export default function MetasPage() {
         </PixelCard>
       ) : null}
 
-      {/* MODAL: + NOVA META / CHEFÃO */}
+      {/* TAB 4: JUROS COMPOSTOS */}
+      {activeTab === "compound" ? (
+        <div className="space-y-4">
+          <PixelCard padding="md" className="space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <PixelIcon name="chart" size={18} color="var(--fin-income-color, #15803D)" />
+                  <h2
+                    className="text-base font-bold leading-tight"
+                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                  >
+                    Simulador de Juros Compostos
+                  </h2>
+                </div>
+                <p className="text-xs mt-0.5" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                  Veja quanto seu dinheiro pode render investindo todo mês no CDI ou renda fixa.
+                </p>
+              </div>
+              <PixelBadge variant="income" icon="sparkle" className="shrink-0">
+                {simAnnualRate.toFixed(1).replace(".", ",")}% a.a.
+              </PixelBadge>
+            </div>
+
+            {/* Monthly Deposit Slider */}
+            <div
+              className="p-3 space-y-2"
+              style={{
+                backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                border: "2px solid var(--fin-border, #111827)",
+                borderRadius: "var(--fin-border-radius, 6px)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold">Aporte mensal</span>
+                <span
+                  className="text-sm font-bold tabular-nums"
+                  style={{ color: "var(--fin-primary, #EC4899)" }}
+                >
+                  {formatBRL(simMonthlyCents, { hide })}/mês
+                </span>
+              </div>
+              <input
+                type="range"
+                min={10000}
+                max={500000}
+                step={5000}
+                value={simMonthlyCents}
+                onChange={(e) => setSimMonthlyCents(Number(e.target.value))}
+                aria-label="Valor do aporte mensal na simulação"
+                className="w-full accent-[var(--fin-primary,#EC4899)] cursor-pointer"
+              />
+              <div className="flex items-center justify-between text-[10px] font-bold" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                <span>R$ 100</span>
+                <span>R$ 1.000</span>
+                <span>R$ 2.500</span>
+                <span>R$ 5.000</span>
+              </div>
+            </div>
+
+            {/* Initial Amount + Annual Rate */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <PixelInput
+                label="Valor inicial (R$)"
+                placeholder="Ex.: 1000,00"
+                inputMode="decimal"
+                value={simInitialInput}
+                onChange={(e) => setSimInitialInput(e.target.value)}
+              />
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs font-bold uppercase">
+                  <span>Taxa anual (%)</span>
+                  <span className="tabular-nums" style={{ color: "var(--fin-income-color, #15803D)" }}>
+                    {simAnnualRate.toFixed(1).replace(".", ",")}% a.a.
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={4}
+                  max={18}
+                  step={0.5}
+                  value={simAnnualRate}
+                  onChange={(e) => setSimAnnualRate(Number(e.target.value))}
+                  aria-label="Taxa de rendimento anual em percentual"
+                  className="w-full accent-[var(--fin-income-color,#15803D)] cursor-pointer"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: "6% Poupança", rate: 6 },
+                    { label: "11% CDI", rate: 11 },
+                    { label: "13,5% Selic", rate: 13.5 },
+                  ].map((preset) => {
+                    const active = Math.abs(simAnnualRate - preset.rate) < 0.01;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setSimAnnualRate(preset.rate)}
+                        className="px-2 py-1 text-[10px] font-bold cursor-pointer"
+                        style={{
+                          backgroundColor: active
+                            ? "var(--fin-income-color, #15803D)"
+                            : "var(--fin-surface, #FFFFFF)",
+                          color: active ? "#FFFFFF" : "var(--fin-text, #111827)",
+                          border: "2px solid var(--fin-border, #111827)",
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Chart: Total Investido vs Juros Ganhos */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold">Total investido vs. Juros ganhos</span>
+                <div className="flex items-center gap-3 text-[11px] font-semibold">
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="inline-block h-2.5 w-2.5"
+                      style={{
+                        backgroundColor: "var(--fin-mp-color, #2563EB)",
+                        border: "1px solid var(--fin-border, #111827)",
+                      }}
+                    />
+                    Investido
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="inline-block h-2.5 w-2.5"
+                      style={{
+                        backgroundColor: "var(--fin-income-color, #15803D)",
+                        border: "1px solid var(--fin-border, #111827)",
+                      }}
+                    />
+                    Juros
+                  </span>
+                </div>
+              </div>
+
+              <PixelBarChart
+                data={compoundChartData}
+                height={210}
+                color="var(--fin-mp-color, #2563EB)"
+                secondaryColor="var(--fin-income-color, #15803D)"
+                valueLabel="Total investido"
+                secondaryLabel="Juros ganhos"
+                formatValue={(val) => formatBRL(Math.round(val * 100), { hide })}
+              />
+            </div>
+
+            {/* 1, 3, 5 e 10 anos cards */}
+            <div className="grid grid-cols-2 gap-2.5">
+              {compoundProjection.map((pt) => (
+                <div
+                  key={pt.years}
+                  className="p-3 space-y-1.5"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px solid var(--fin-border, #111827)",
+                    borderRadius: "var(--fin-border-radius, 6px)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <PixelBadge variant="accent">
+                      {pt.years} {pt.years === 1 ? "ano" : "anos"}
+                    </PixelBadge>
+                    <PixelIcon name="coin" size={14} color="#D97706" />
+                  </div>
+                  <p
+                    className="text-sm sm:text-base font-bold tabular-nums leading-tight"
+                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                  >
+                    {formatBRL(pt.projectedTotalCents, { hide })}
+                  </p>
+                  <div className="space-y-0.5 text-[11px] tabular-nums">
+                    <div className="flex items-center justify-between gap-1">
+                      <span style={{ color: "var(--fin-text-muted, #4B5563)" }}>Investido:</span>
+                      <span className="font-semibold">
+                        {formatBRL(pt.totalInvestedCents, { hide, compact: true })}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span style={{ color: "var(--fin-text-muted, #4B5563)" }}>Juros:</span>
+                      <span
+                        className="font-bold"
+                        style={{ color: "var(--fin-income-color, #15803D)" }}
+                      >
+                        +{formatBRL(pt.interestEarnedCents, { hide, compact: true })}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </PixelCard>
+        </div>
+      ) : null}
+
+      {/* MODAL: + NOVA META / DÍVIDA */}
       <PixelModal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="Nova Meta / Chefão"
+        title={copy.newGoalOrDebt}
         subtitle="Defina seu objetivo e veja quanto separar por mês"
         icon={kind === "debt_boss" ? "dragon" : "target"}
       >
@@ -1328,8 +1953,8 @@ export default function MetasPage() {
           <div className="grid grid-cols-2 gap-2">
             {(
               [
-                { id: "savings" as const, label: "Meta (Missão)", icon: "target" as PixelIconName },
-                { id: "debt_boss" as const, label: "Dívida (Chefão)", icon: "dragon" as PixelIconName },
+                { id: "savings" as const, label: "Meta / Reserva", icon: "target" as PixelIconName },
+                { id: "debt_boss" as const, label: copy.debtBadge, icon: "dragon" as PixelIconName },
               ]
             ).map((opt) => {
               const active = kind === opt.id;
@@ -1559,19 +2184,19 @@ export default function MetasPage() {
         </form>
       </PixelModal>
 
-      {/* MODAL: FAZER APORTE / ATACAR CHEFÃO */}
+      {/* MODAL: FAZER APORTE / PAGAR DÍVIDA */}
       <PixelModal
         open={Boolean(contribGoal)}
         onClose={() => setContribGoal(null)}
         title={
           contribGoal?.kind === "debt_boss"
-            ? `Atacar ${contribGoal.name}`
+            ? `${copy.payDebtAction} — ${contribGoal.name}`
             : `Fazer Aporte — ${contribGoal?.name ?? ""}`
         }
         subtitle={
           contribGoal?.kind === "debt_boss"
-            ? "Cada pagamento reduz o HP do chefão e rende XP!"
-            : "Registre quanto você guardou nesta missão"
+            ? "Cada pagamento reduz o saldo devedor e rende XP!"
+            : "Registre quanto você guardou nesta meta"
         }
         icon={contribGoal?.kind === "debt_boss" ? "sword" : "coin"}
       >
@@ -1621,7 +2246,7 @@ export default function MetasPage() {
                 icon={contribGoal.kind === "debt_boss" ? "sword" : "coin"}
                 loading={submitting}
               >
-                {contribGoal.kind === "debt_boss" ? "Confirmar Ataque" : "Confirmar Aporte"}
+                {contribGoal.kind === "debt_boss" ? copy.payDebtAction : "Confirmar Aporte"}
               </PixelButton>
             </div>
           </form>

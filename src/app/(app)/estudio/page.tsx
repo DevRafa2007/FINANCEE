@@ -10,6 +10,7 @@ import {
   decodeThemeCode,
   encodeThemeCode,
   getContrastRatio,
+  relativeLuminance,
   suggestAccessibleColor,
   type PresetTheme,
   type ThemeTokens,
@@ -488,6 +489,7 @@ export default function EstudioPage() {
   } = useFinance();
 
   const [activeTab, setActiveTab] = useState<StudioTab>("temas");
+  const [themeFilter, setThemeFilter] = useState<"all" | "light" | "dark" | "retro">("all");
   const [previewCollapsed, setPreviewCollapsed] = useState(false);
   const [customThemeName, setCustomThemeName] = useState(themeName);
   const [savingCloud, setSavingCloud] = useState(false);
@@ -514,6 +516,51 @@ export default function EstudioPage() {
     () => new Set(state.inventory.map((item) => item.item_key)),
     [state.inventory]
   );
+
+  const filteredPresets = useMemo(() => {
+    return PRESET_THEMES.filter((preset) => {
+      if (themeFilter === "dark") {
+        return relativeLuminance(preset.tokens.bg) < 0.25;
+      }
+      if (themeFilter === "light") {
+        return relativeLuminance(preset.tokens.bg) >= 0.25;
+      }
+      if (themeFilter === "retro") {
+        return preset.tokens.borderStyle === "pixel";
+      }
+      return true;
+    });
+  }, [themeFilter]);
+
+  const handleSurpriseTheme = () => {
+    const unlocked = PRESET_THEMES.filter((preset) => {
+      const cost = THEME_COSTS[preset.id] ?? 0;
+      return cost === 0 || ownedKeys.has(`theme:${preset.id}`);
+    });
+    if (unlocked.length === 0) return;
+    const candidates = unlocked.filter((p) => p.name !== themeName);
+    const pool = candidates.length > 0 ? candidates : unlocked;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    applyPreset(chosen.id);
+    setCustomThemeName(chosen.name);
+    setBgUrlDraft(chosen.tokens.bgImageUrl ?? "");
+    playSfx("levelup");
+    pushToast({ message: `Tema surpresa "${chosen.name}" aplicado!`, variant: "chest" });
+  };
+
+  const currentLanguageMode = tokens.languageMode ?? "direct";
+
+  const handleSelectLanguageMode = (mode: "direct" | "rpg") => {
+    updateToken("languageMode", mode);
+    playSfx("click");
+    pushToast({
+      message:
+        mode === "direct"
+          ? "Linguagem alterada para Português Direto!"
+          : "Modo RPG Clássico ativado!",
+      variant: "success",
+    });
+  };
 
   const updateToken = <K extends keyof ThemeTokens>(key: K, value: ThemeTokens[K]) => {
     setTokens((prev) => ({ ...prev, [key]: value }), customThemeName || "Personalizado");
@@ -798,14 +845,56 @@ export default function EstudioPage() {
       {/* TAB 1: TEMAS */}
       {activeTab === "temas" ? (
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-medium" style={{ color: "var(--fin-text-muted)" }}>
               Escolha um tema pronto ou personalize qualquer cor gratuitamente na aba Cores.
             </p>
+            <PixelButton
+              size="sm"
+              variant="accent"
+              icon="sparkle"
+              onClick={handleSurpriseTheme}
+            >
+              Surpreenda-me
+            </PixelButton>
+          </div>
+
+          {/* Quick Theme Filter Pills */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { key: "all", label: `Todos (${PRESET_THEMES.length})` },
+                { key: "light", label: "Claros" },
+                { key: "dark", label: "Escuros" },
+                { key: "retro", label: "Retrô" },
+              ] as const
+            ).map((pill) => {
+              const active = themeFilter === pill.key;
+              return (
+                <button
+                  key={pill.key}
+                  type="button"
+                  onClick={() => {
+                    playSfx("click");
+                    setThemeFilter(pill.key);
+                  }}
+                  className="min-h-[36px] px-3 py-1 text-xs font-bold cursor-pointer pixel-press"
+                  style={{
+                    backgroundColor: active ? "var(--fin-primary)" : "var(--fin-surface)",
+                    color: active ? "var(--fin-primary-text)" : "var(--fin-text)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                    boxShadow: active ? "2px 2px 0px var(--fin-border)" : "none",
+                  }}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {PRESET_THEMES.map((preset) => {
+            {filteredPresets.map((preset) => {
               const cost = THEME_COSTS[preset.id] ?? 0;
               const isOwned = cost === 0 || ownedKeys.has(`theme:${preset.id}`);
               const isActive = themeName === preset.name;
@@ -915,6 +1004,85 @@ export default function EstudioPage() {
       {/* TAB 3: ESTILO & BOTÕES */}
       {activeTab === "estilo" ? (
         <div className="space-y-3">
+          {/* Modo de Linguagem */}
+          <PixelCard padding="sm" className="space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <PixelIcon name="scroll" size={16} />
+                <h3 className="font-pixel-heading text-sm font-bold">Modo de Linguagem</h3>
+              </div>
+              <PixelBadge variant="accent">
+                {currentLanguageMode === "direct" ? "Português Direto" : "RPG Clássico"}
+              </PixelBadge>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleSelectLanguageMode("direct")}
+                className="p-3 text-left space-y-1 cursor-pointer pixel-press"
+                style={{
+                  backgroundColor:
+                    currentLanguageMode === "direct"
+                      ? "var(--fin-primary)"
+                      : "var(--fin-surface-alt)",
+                  color:
+                    currentLanguageMode === "direct"
+                      ? "var(--fin-primary-text)"
+                      : "var(--fin-text)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                  boxShadow:
+                    currentLanguageMode === "direct"
+                      ? "2px 2px 0px var(--fin-border)"
+                      : "none",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold">Português Direto (Recomendado)</span>
+                  {currentLanguageMode === "direct" ? (
+                    <PixelIcon name="check" size={14} />
+                  ) : null}
+                </div>
+                <p className="text-[11px] leading-snug opacity-90 m-0">
+                  Termos claros de finanças mantendo 100% do pixel art.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelectLanguageMode("rpg")}
+                className="p-3 text-left space-y-1 cursor-pointer pixel-press"
+                style={{
+                  backgroundColor:
+                    currentLanguageMode === "rpg"
+                      ? "var(--fin-primary)"
+                      : "var(--fin-surface-alt)",
+                  color:
+                    currentLanguageMode === "rpg"
+                      ? "var(--fin-primary-text)"
+                      : "var(--fin-text)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                  boxShadow:
+                    currentLanguageMode === "rpg"
+                      ? "2px 2px 0px var(--fin-border)"
+                      : "none",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold">Modo RPG Clássico</span>
+                  {currentLanguageMode === "rpg" ? (
+                    <PixelIcon name="check" size={14} />
+                  ) : null}
+                </div>
+                <p className="text-[11px] leading-snug opacity-90 m-0">
+                  Ativa Tesouro, HP/MP, Chefão, Poções e Mochila.
+                </p>
+              </button>
+            </div>
+          </PixelCard>
+
           {/* Geometria */}
           <PixelCard padding="sm" className="space-y-3">
             <h3 className="font-pixel-heading text-sm font-bold">Bordas, Sombra & Escala Pixel</h3>

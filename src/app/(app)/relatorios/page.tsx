@@ -10,6 +10,7 @@ import {
   getCurrentMonthKey,
 } from "@/lib/domain/money";
 import { calculateLevelFromXp, getFlameStage } from "@/lib/domain/gamification";
+import { buildSixMonthReport } from "@/lib/domain/analytics-6m";
 import { PixelCard } from "@/components/pixel/PixelCard";
 import { PixelButton } from "@/components/pixel/PixelButton";
 import { PixelBadge } from "@/components/pixel/PixelBadge";
@@ -45,6 +46,28 @@ export default function RelatoriosPage() {
   const categoryMap = useMemo(
     () => new Map(state.categories.map((c) => [c.id, c])),
     [state.categories]
+  );
+
+  // 6-month analytics report (evolution, top merchants, category comparison, savings rate)
+  const sixMonthReport = useMemo(
+    () =>
+      buildSixMonthReport({
+        transactions: state.transactions,
+        categories: state.categories,
+        referenceMonth: selectedMonth,
+      }),
+    [state.transactions, state.categories, selectedMonth]
+  );
+
+  const sixMonthChartData: PixelChartPoint[] = useMemo(
+    () =>
+      sixMonthReport.months.map((m) => ({
+        label: m.label,
+        value: Math.round(m.incomeCents / 100),
+        secondaryValue: Math.round(m.expenseCents / 100),
+        meta: `Saldo: ${formatBRL(m.netCents, { hide, showSign: true })} • Poupança: ${m.savingsRatePercent}%`,
+      })),
+    [sixMonthReport.months, hide]
   );
 
   // Filter transactions for selected month (excluding internal transfers)
@@ -243,15 +266,15 @@ export default function RelatoriosPage() {
         </div>
       </div>
 
-      {/* Income vs Expense vs Net Savings */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+      {/* Income vs Expense vs Net Savings vs Savings Rate */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <PixelCard padding="sm">
           <div className="flex items-center justify-between text-xs font-bold" style={{ color: "var(--fin-text-muted)" }}>
             <span>Entradas</span>
             <PixelIcon name="coin" size={14} color="var(--fin-income-color)" />
           </div>
           <div
-            className="font-pixel-heading text-lg font-bold tabular-nums mt-1"
+            className="font-pixel-heading text-base sm:text-lg font-bold tabular-nums mt-1 truncate"
             style={{ color: "var(--fin-income-color)" }}
           >
             {formatBRL(totals.incomeCents, { hide })}
@@ -264,7 +287,7 @@ export default function RelatoriosPage() {
             <PixelIcon name="receipt" size={14} color="var(--fin-expense-color)" />
           </div>
           <div
-            className="font-pixel-heading text-lg font-bold tabular-nums mt-1"
+            className="font-pixel-heading text-base sm:text-lg font-bold tabular-nums mt-1 truncate"
             style={{ color: "var(--fin-expense-color)" }}
           >
             {formatBRL(totals.expenseCents, { hide })}
@@ -273,13 +296,11 @@ export default function RelatoriosPage() {
 
         <PixelCard padding="sm" variant="alt">
           <div className="flex items-center justify-between text-xs font-bold" style={{ color: "var(--fin-text-muted)" }}>
-            <span>Economia Líquida</span>
-            <PixelBadge variant={totals.netSavingsCents >= 0 ? "income" : "expense"}>
-              {totals.savingsRate}%
-            </PixelBadge>
+            <span className="truncate">Economia Líquida</span>
+            <PixelIcon name="chest" size={14} color="#D97706" />
           </div>
           <div
-            className="font-pixel-heading text-lg font-bold tabular-nums mt-1"
+            className="font-pixel-heading text-base sm:text-lg font-bold tabular-nums mt-1 truncate"
             style={{
               color:
                 totals.netSavingsCents >= 0
@@ -290,7 +311,224 @@ export default function RelatoriosPage() {
             {formatBRL(totals.netSavingsCents, { hide, showSign: true })}
           </div>
         </PixelCard>
+
+        <PixelCard padding="sm" variant="alt">
+          <div className="flex items-center justify-between gap-1 text-xs font-bold" style={{ color: "var(--fin-text-muted)" }}>
+            <span className="truncate">Taxa de Poupança</span>
+            <PixelBadge
+              variant={
+                sixMonthReport.currentMonthSavingsRate >= 20
+                  ? "income"
+                  : sixMonthReport.currentMonthSavingsRate >= 0
+                    ? "warning"
+                    : "expense"
+              }
+            >
+              {sixMonthReport.currentMonthSavingsRate >= 20
+                ? "Ótima"
+                : sixMonthReport.currentMonthSavingsRate >= 0
+                  ? "No azul"
+                  : "Atenção"}
+            </PixelBadge>
+          </div>
+          <div
+            className="font-pixel-heading text-base sm:text-lg font-bold tabular-nums mt-1"
+            style={{
+              color:
+                sixMonthReport.currentMonthSavingsRate >= 0
+                  ? "var(--fin-income-color)"
+                  : "var(--fin-expense-color)",
+            }}
+          >
+            {sixMonthReport.currentMonthSavingsRate}%
+          </div>
+        </PixelCard>
       </div>
+
+      {/* Evolução dos Últimos 6 Meses */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="chart" size={18} color="var(--fin-income-color)" />
+            <h2 className="font-pixel-heading text-base font-bold">
+              Evolução dos Últimos 6 Meses
+            </h2>
+          </div>
+          <PixelBadge variant="warning" icon="receipt">
+            Média saídas: {formatBRL(sixMonthReport.avgMonthlyExpenseCents, { hide })}/mês
+          </PixelBadge>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-semibold">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="inline-block h-2.5 w-2.5"
+                style={{
+                  backgroundColor: "var(--fin-income-color)",
+                  border: "1px solid var(--fin-border)",
+                }}
+              />
+              Entradas
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="inline-block h-2.5 w-2.5"
+                style={{
+                  backgroundColor: "var(--fin-expense-color)",
+                  border: "1px solid var(--fin-border)",
+                }}
+              />
+              Saídas
+            </span>
+          </div>
+          <span className="tabular-nums" style={{ color: "var(--fin-text-muted)" }}>
+            Média entradas: {formatBRL(sixMonthReport.avgMonthlyIncomeCents, { hide })}/mês
+          </span>
+        </div>
+
+        <PixelBarChart
+          data={sixMonthChartData}
+          height={210}
+          color="var(--fin-income-color)"
+          secondaryColor="var(--fin-expense-color)"
+          valueLabel="Entradas"
+          secondaryLabel="Saídas"
+          formatValue={(val) => formatBRL(Math.round(val * 100), { hide })}
+          emptyMessage="Sem movimentações nos últimos 6 meses."
+        />
+      </PixelCard>
+
+      {/* Top 10 Estabelecimentos (6 meses) */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <PixelIcon name="shop" size={18} color="var(--fin-primary)" />
+            <h2 className="font-pixel-heading text-base font-bold truncate">
+              Top 10 Estabelecimentos (6 meses)
+            </h2>
+          </div>
+          <PixelBadge variant="muted">
+            {sixMonthReport.topMerchants.length} locais
+          </PixelBadge>
+        </div>
+
+        {sixMonthReport.topMerchants.length === 0 ? (
+          <p className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
+            Nenhuma despesa registrada nos últimos 6 meses para montar o ranking.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {sixMonthReport.topMerchants.map((merchant, idx) => (
+              <div
+                key={`${merchant.name}-${idx}`}
+                className="p-2.5 flex items-center justify-between gap-2 text-xs"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className="w-6 h-6 flex items-center justify-center shrink-0 text-[11px] font-bold tabular-nums"
+                    style={{
+                      backgroundColor:
+                        idx < 3 ? "var(--fin-primary)" : "var(--fin-surface)",
+                      color:
+                        idx < 3 ? "var(--fin-primary-text)" : "var(--fin-text)",
+                      border: "2px solid var(--fin-border)",
+                      fontFamily: "var(--fin-font-heading, monospace)",
+                    }}
+                  >
+                    {idx + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-bold truncate">{merchant.name}</div>
+                    <div className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted)" }}>
+                      {merchant.count} {merchant.count === 1 ? "compra" : "compras"} • Ticket médio{" "}
+                      {formatBRL(merchant.avgCents, { hide })}
+                    </div>
+                  </div>
+                </div>
+                <span className="font-bold tabular-nums shrink-0">
+                  {formatBRL(merchant.totalCents, { hide })}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </PixelCard>
+
+      {/* Este Mês vs. Média de 6 Meses */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <PixelIcon name="sliders" size={18} color="var(--fin-accent)" />
+            <h2 className="font-pixel-heading text-base font-bold truncate">
+              Este Mês vs. Média de 6 Meses
+            </h2>
+          </div>
+          <PixelBadge variant="muted">Por categoria</PixelBadge>
+        </div>
+
+        {sixMonthReport.categoryComparison.length === 0 ? (
+          <p className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
+            Categorize seus gastos para comparar este mês com a média dos últimos 6 meses.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {sixMonthReport.categoryComparison.map((item) => {
+              const deltaVariant =
+                item.deltaPercent > 0
+                  ? "expense"
+                  : item.deltaPercent < 0
+                    ? "income"
+                    : "muted";
+              const deltaLabel =
+                item.deltaPercent > 0
+                  ? `+${item.deltaPercent}%`
+                  : `${item.deltaPercent}%`;
+
+              return (
+                <div
+                  key={item.categoryId}
+                  className="p-2.5 flex items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="w-7 h-7 flex items-center justify-center shrink-0"
+                      style={{
+                        backgroundColor: item.color,
+                        color: "#FFFFFF",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "4px",
+                      }}
+                    >
+                      <PixelIcon name={item.icon} size={14} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-bold truncate">{item.name}</div>
+                      <div className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted)" }}>
+                        Mês: <strong>{formatBRL(item.currentMonthCents, { hide })}</strong> • Média 6m:{" "}
+                        {formatBRL(item.sixMonthAvgCents, { hide })}
+                      </div>
+                    </div>
+                  </div>
+                  <PixelBadge variant={deltaVariant} className="shrink-0 tabular-nums">
+                    {deltaLabel}
+                  </PixelBadge>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </PixelCard>
 
       {/* Gastos por Categoria */}
       <PixelCard padding="md" className="space-y-3">

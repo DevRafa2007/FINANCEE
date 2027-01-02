@@ -22,8 +22,10 @@ import { filterFinanceStateByBank } from "@/lib/domain/bank-filter";
 import { detectInternalTransferPairs } from "@/lib/domain/ofx-csv";
 import { getContrastRatio } from "@/lib/domain/theme";
 import {
+  addMonths,
   formatBRL,
   getCurrentDateISO,
+  getCurrentMonthKey,
   parseBRLToCents,
   parseDateParts,
   splitCentsEvenly,
@@ -35,6 +37,15 @@ import type {
 } from "@/types/finance";
 
 type FilterChip = "all" | "unlabeled" | "income" | "expense" | "transfer";
+type PeriodFilter = "this_month" | "last_month" | "3m" | "6m" | "all";
+
+const PERIOD_OPTIONS: ReadonlyArray<{ id: PeriodFilter; label: string }> = [
+  { id: "this_month", label: "Este mês" },
+  { id: "last_month", label: "Mês passado" },
+  { id: "3m", label: "3 meses" },
+  { id: "6m", label: "6 meses" },
+  { id: "all", label: "Tudo" },
+];
 
 interface SplitPartDraft {
   id: string;
@@ -140,6 +151,11 @@ export default function ExtratoPage() {
     deleteLabelRule,
     autoCategorizeExistingTransactions,
     syncAllBankConnections,
+    markInternalTransfer,
+    batchApplyRuleToExisting,
+    addSharedDebt,
+    toggleSharedDebtPaid,
+    deleteSharedDebt,
     pushToast,
   } = useFinance();
   const state = useMemo(
@@ -150,12 +166,34 @@ export default function ExtratoPage() {
 
   const hide = state.profile.privacy_mode;
   const todayISO = useMemo(() => getCurrentDateISO(), []);
+  const currentMonth = useMemo(() => getCurrentMonthKey(), []);
 
   // Filters & search
   const [search, setSearch] = useState("");
+  const [periodFilter, setPeriodFilter] = useState<PeriodFilter>("this_month");
   const [activeChip, setActiveChip] = useState<FilterChip>("all");
   const [selectedAccountId, setSelectedAccountId] = useState<string>("all");
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>("all");
+
+  // Internal transfer marking & batch rule state
+  const [markingTransferKey, setMarkingTransferKey] = useState<string | null>(
+    null
+  );
+  const [applyingBatchRule, setApplyingBatchRule] = useState(false);
+
+  // "Quem me deve?" (Shared Debts) state
+  const [debtsExpanded, setDebtsExpanded] = useState(false);
+  const [showNewDebtForm, setShowNewDebtForm] = useState(false);
+  const [newDebtFriend, setNewDebtFriend] = useState("");
+  const [newDebtDesc, setNewDebtDesc] = useState("");
+  const [newDebtAmount, setNewDebtAmount] = useState("");
+  const [savingDebt, setSavingDebt] = useState(false);
+
+  // Inline "Rachar Conta" inside edit modal
+  const [modalSplitFriendOpen, setModalSplitFriendOpen] = useState(false);
+  const [modalFriendName, setModalFriendName] = useState("");
+  const [modalFriendAmount, setModalFriendAmount] = useState("");
+  const [savingModalDebt, setSavingModalDebt] = useState(false);
 
   // Modals
   const [quickAddOpen, setQuickAddOpen] = useState(false);
@@ -245,6 +283,124 @@ export default function ExtratoPage() {
     return map;
   }, [state.transactions]);
 
+  // Unmarked internal transfer pairs (non-transfer transactions across different accounts)
+  const unmarkedTransferPairs = useMemo(() => {
+    const txById = new Map(state.transactions.map((t) => [t.id, t]));
+    const candidates = state.transactions
+      .filter(
+        (tx) =>
+          Boolean(tx.account_id) &&
+          tx.type !== "transfer" &&
+          !tx.transfer_pair_id
+      )
+      .map((tx) => ({
+        id: tx.id,
+        accountId: tx.account_id as string,
+        amountCents:
+          tx.type === "expense"
+            ? -Math.abs(tx.amount_cents)
+            : Math.abs(tx.amount_cents),
+        type: tx.type,
+        occurredOn: tx.occurred_on,
+      }));
+
+    return detectInternalTransferPairs(candidates)
+      .map(([idA, idB]) => {
+        const txA = txById.get(idA);
+        const txB = txById.get(idB);
+        if (!txA || !txB) return null;
+        return { idA, idB, txA, txB };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }, [state.transactions]);
+
+  // Shared debts ("Quem me deve?")
+  const pendingDebts = useMemo(
+    () => state.sharedDebts.filter((d) => d.status === "pending"),
+    [state.sharedDebts]
+  );
+
+  const pendingDebtsTotalCents = useMemo(
+    () => pendingDebts.reduce((sum, d) => sum + d.amount_cents, 0),
+    [pendingDebts]
+  );
+
+  const orderedSharedDebts = useMemo(
+    () =>
+      [...state.sharedDebts].sort((a, b) => {
+        if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
+        return b.created_at.localeCompare(a.created_at);
+      }),
+    [state.sharedDebts]
+  );
+
+  async function handleMarkTransferPair(idA: string, idB: string) {
+    const key = `${idA}:${idB}`;
+    setMarkingTransferKey(key);
+    try {
+      await markInternalTransfer(idA, idB);
+    } finally {
+      setMarkingTransferKey(null);
+    }
+  }
+
+  async function handleAddSharedDebt(e: React.FormEvent) {
+    e.preventDefault();
+    const amountCents = Math.abs(parseBRLToCents(newDebtAmount));
+    if (!newDebtFriend.trim() || amountCents <= 0) return;
+
+    setSavingDebt(true);
+    try {
+      await addSharedDebt({
+        friend_name: newDebtFriend.trim(),
+        description: newDebtDesc.trim() || "Conta dividida",
+        amount_cents: amountCents,
+      });
+      setNewDebtFriend("");
+      setNewDebtDesc("");
+      setNewDebtAmount("");
+      setShowNewDebtForm(false);
+    } finally {
+      setSavingDebt(false);
+    }
+  }
+
+  async function handleSaveModalSharedDebt(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingTx) return;
+    const amountCents = Math.abs(parseBRLToCents(modalFriendAmount));
+    if (!modalFriendName.trim() || amountCents <= 0) return;
+
+    setSavingModalDebt(true);
+    try {
+      await addSharedDebt({
+        friend_name: modalFriendName.trim(),
+        description: editLabel.trim() || editingTx.bank_description,
+        amount_cents: amountCents,
+        transaction_id: editingTx.id,
+      });
+      setModalFriendName("");
+      setModalSplitFriendOpen(false);
+    } finally {
+      setSavingModalDebt(false);
+    }
+  }
+
+  async function handleBatchApplyRule() {
+    if (!editingTx || !editRulePattern.trim()) return;
+    const cleanLabel = editLabel.trim() || editingTx.bank_description;
+    setApplyingBatchRule(true);
+    try {
+      await batchApplyRuleToExisting(
+        editRulePattern.trim(),
+        cleanLabel,
+        editCategoryId || null
+      );
+    } finally {
+      setApplyingBatchRule(false);
+    }
+  }
+
   const unlabeledTransactions = useMemo(
     () => state.transactions.filter((tx) => !tx.is_labeled),
     [state.transactions]
@@ -273,11 +429,28 @@ export default function ExtratoPage() {
     }
   }
 
-  // Filtered transactions
+  // Filtered transactions (period + chip + account + category + search)
   const filteredTransactions = useMemo(() => {
     const query = normalizeSearch(search);
+    const lastMonthKey = addMonths(currentMonth, -1);
+    const threeMonthsCutoff = addMonths(currentMonth, -2);
+    const sixMonthsCutoff = addMonths(currentMonth, -5);
 
     return state.transactions.filter((tx) => {
+      const txMonth = tx.occurred_on.slice(0, 7);
+      if (periodFilter === "this_month" && txMonth !== currentMonth) {
+        return false;
+      }
+      if (periodFilter === "last_month" && txMonth !== lastMonthKey) {
+        return false;
+      }
+      if (periodFilter === "3m" && txMonth < threeMonthsCutoff) {
+        return false;
+      }
+      if (periodFilter === "6m" && txMonth < sixMonthsCutoff) {
+        return false;
+      }
+
       const isTransfer =
         tx.type === "transfer" ||
         Boolean(tx.transfer_pair_id) ||
@@ -314,13 +487,48 @@ export default function ExtratoPage() {
     });
   }, [
     activeChip,
+    currentMonth,
     internalTransferPairMap,
+    periodFilter,
     search,
     selectedAccountId,
     selectedCategoryId,
     state.accounts,
     state.transactions,
   ]);
+
+  // Dynamic Filter Summary computed strictly over filteredTransactions
+  const filteredSummary = useMemo(() => {
+    let incomeCents = 0;
+    let expenseCents = 0;
+    let expenseCount = 0;
+    let nonTransferTotalCents = 0;
+    let nonTransferCount = 0;
+
+    for (const tx of filteredTransactions) {
+      if (tx.type === "income") {
+        incomeCents += tx.amount_cents;
+        nonTransferTotalCents += tx.amount_cents;
+        nonTransferCount += 1;
+      } else if (tx.type === "expense") {
+        expenseCents += tx.amount_cents;
+        expenseCount += 1;
+        nonTransferTotalCents += tx.amount_cents;
+        nonTransferCount += 1;
+      }
+    }
+
+    const netCents = incomeCents - expenseCents;
+    const count = filteredTransactions.length;
+    const averageCents =
+      expenseCount > 0 && incomeCents === 0
+        ? Math.round(expenseCents / expenseCount)
+        : nonTransferCount > 0
+          ? Math.round(nonTransferTotalCents / nonTransferCount)
+          : 0;
+
+    return { incomeCents, expenseCents, netCents, count, averageCents };
+  }, [filteredTransactions]);
 
   // Group filtered transactions by occurred_on (newest date first)
   const groupedByDate = useMemo(() => {
@@ -372,6 +580,11 @@ export default function ExtratoPage() {
     setEditAlwaysRule(false);
     setEditRulePattern(extractSuggestedPattern(tx.bank_description));
     setConfirmDelete(false);
+    setModalSplitFriendOpen(false);
+    setModalFriendName("");
+    setModalFriendAmount(
+      formatCentsForInput(Math.round(tx.amount_cents / 2))
+    );
     setReceiptPreviewUrl(null);
     setReceiptStatusMsg(
       tx.receipt_path ? `Comprovante salvo: ${tx.receipt_path}` : null
@@ -749,15 +962,61 @@ export default function ExtratoPage() {
         </div>
       </div>
 
-      {/* Search + Horizontal Chips + Account/Category Dropdowns */}
+      {/* Search + Period Pills + Horizontal Chips + Account/Category Dropdowns */}
       <PixelCard padding="sm" className="space-y-2.5">
         <PixelInput
           icon="receipt"
           placeholder="Buscar por legenda ou texto do banco..."
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            const wasEmpty = search.trim().length === 0;
+            const isNowEmpty = nextVal.trim().length === 0;
+            setSearch(nextVal);
+            if (wasEmpty && !isNowEmpty) {
+              setPeriodFilter("all");
+            } else if (!wasEmpty && isNowEmpty) {
+              setPeriodFilter("this_month");
+            }
+          }}
           aria-label="Buscar movimentações por legenda ou descrição bancária"
         />
+
+        {/* Quick Period Pills */}
+        <div
+          className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
+          role="tablist"
+          aria-label="Filtrar período"
+        >
+          {PERIOD_OPTIONS.map((opt) => {
+            const active = periodFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  playSfx("click");
+                  setPeriodFilter(opt.id);
+                }}
+                className="shrink-0 min-h-[32px] px-2.5 py-1 text-[11px] font-bold inline-flex items-center cursor-pointer pixel-press"
+                style={{
+                  backgroundColor: active
+                    ? "var(--fin-secondary)"
+                    : "var(--fin-surface)",
+                  color: active
+                    ? "var(--fin-secondary-text)"
+                    : "var(--fin-text-muted)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
 
         {/* Horizontal Filter Chips */}
         <div
@@ -836,6 +1095,373 @@ export default function ExtratoPage() {
         </div>
       </PixelCard>
 
+      {/* Dynamic Filter Summary Bar */}
+      <PixelCard variant="alt" padding="sm">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div
+            className="p-2 min-w-0"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <span
+              className="block text-[10px] font-bold uppercase"
+              style={{ color: "var(--fin-text-muted)" }}
+            >
+              Entradas
+            </span>
+            <span
+              className="text-xs font-bold tabular-nums truncate block"
+              style={{ color: "var(--fin-income-color)" }}
+            >
+              {formatBRL(filteredSummary.incomeCents, { hide })}
+            </span>
+          </div>
+
+          <div
+            className="p-2 min-w-0"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <span
+              className="block text-[10px] font-bold uppercase"
+              style={{ color: "var(--fin-text-muted)" }}
+            >
+              Saídas
+            </span>
+            <span
+              className="text-xs font-bold tabular-nums truncate block"
+              style={{ color: "var(--fin-expense-color)" }}
+            >
+              {formatBRL(filteredSummary.expenseCents, { hide })}
+            </span>
+          </div>
+
+          <div
+            className="p-2 min-w-0"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <span
+              className="block text-[10px] font-bold uppercase"
+              style={{ color: "var(--fin-text-muted)" }}
+            >
+              Saldo
+            </span>
+            <span
+              className="text-xs font-bold tabular-nums truncate block"
+              style={{
+                color:
+                  filteredSummary.netCents >= 0
+                    ? "var(--fin-income-color)"
+                    : "var(--fin-expense-color)",
+              }}
+            >
+              {formatBRL(filteredSummary.netCents, { hide, showSign: true })}
+            </span>
+          </div>
+
+          <div
+            className="p-2 min-w-0"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <span
+              className="block text-[10px] font-bold uppercase"
+              style={{ color: "var(--fin-text-muted)" }}
+            >
+              Qtd / Média
+            </span>
+            <span className="text-xs font-bold tabular-nums truncate block">
+              {filteredSummary.count}{" "}
+              {filteredSummary.count === 1 ? "item" : "itens"}
+              {filteredSummary.averageCents > 0
+                ? ` • ${formatBRL(filteredSummary.averageCents, { hide })}`
+                : ""}
+            </span>
+          </div>
+        </div>
+      </PixelCard>
+
+      {/* Internal Pix Transfer Detector Banner */}
+      {unmarkedTransferPairs.length > 0 && (
+        <PixelCard
+          padding="sm"
+          className="space-y-2.5"
+          style={{
+            backgroundColor:
+              "color-mix(in srgb, var(--fin-accent) 12%, var(--fin-surface))",
+            borderColor: "var(--fin-accent)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <PixelIcon
+                name="transfer"
+                size={16}
+                color="var(--fin-accent)"
+                className="shrink-0"
+              />
+              <span className="text-xs font-bold truncate">
+                {unmarkedTransferPairs.length === 1
+                  ? "Possível transferência própria detectada"
+                  : `${unmarkedTransferPairs.length} possíveis transferências próprias`}
+              </span>
+            </div>
+            <PixelBadge variant="accent">Pix interno</PixelBadge>
+          </div>
+
+          <div className="space-y-2">
+            {unmarkedTransferPairs.slice(0, 3).map(({ idA, idB, txA, txB }) => {
+              const accA = accountMap.get(txA.account_id ?? "")?.name ?? "Conta A";
+              const accB = accountMap.get(txB.account_id ?? "")?.name ?? "Conta B";
+              const pairKey = `${idA}:${idB}`;
+              return (
+                <div
+                  key={pairKey}
+                  className="p-2.5 space-y-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold truncate">
+                      {accA} ↔ {accB}
+                    </span>
+                    <span className="font-bold tabular-nums shrink-0">
+                      {formatBRL(txA.amount_cents, { hide })}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="text-[11px] font-medium"
+                      style={{ color: "var(--fin-text-muted)" }}
+                    >
+                      {formatDateHeading(txA.occurred_on, todayISO)}
+                    </span>
+                    <PixelButton
+                      size="sm"
+                      variant="primary"
+                      icon="transfer"
+                      loading={markingTransferKey === pairKey}
+                      onClick={() => void handleMarkTransferPair(idA, idB)}
+                    >
+                      Marcar como transferência própria
+                    </PixelButton>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </PixelCard>
+      )}
+
+      {/* Compact "Quem me deve?" (Shared Debts) Collapsible Section */}
+      <PixelCard padding="sm" className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              playSfx("click");
+              setDebtsExpanded((prev) => !prev);
+            }}
+            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+          >
+            <PixelIcon name="wallet" size={16} color="var(--fin-primary)" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs font-bold uppercase tracking-wide">
+                  Quem me deve?
+                </span>
+                {pendingDebts.length > 0 && (
+                  <PixelBadge variant="warning">
+                    {pendingDebts.length}{" "}
+                    {pendingDebts.length === 1 ? "pendente" : "pendentes"}
+                  </PixelBadge>
+                )}
+              </div>
+              <p
+                className="text-[11px] font-semibold tabular-nums"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                {pendingDebtsTotalCents > 0
+                  ? `A receber: ${formatBRL(pendingDebtsTotalCents, { hide })}`
+                  : "Nenhuma conta rachada pendente"}
+              </p>
+            </div>
+            <span
+              className={`inline-flex transition-transform ${
+                debtsExpanded ? "rotate-90" : ""
+              }`}
+            >
+              <PixelIcon name="chevron-right" size={15} />
+            </span>
+          </button>
+
+          <PixelButton
+            size="sm"
+            variant="secondary"
+            icon="plus"
+            onClick={() => {
+              setDebtsExpanded(true);
+              setShowNewDebtForm((prev) => !prev);
+            }}
+          >
+            Rachar
+          </PixelButton>
+        </div>
+
+        {debtsExpanded && (
+          <div className="space-y-2.5 pt-1">
+            {showNewDebtForm && (
+              <form
+                onSubmit={handleAddSharedDebt}
+                className="p-2.5 space-y-2"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <PixelInput
+                    label="Quem deve?"
+                    placeholder="Ex.: João, Ana"
+                    value={newDebtFriend}
+                    onChange={(e) => setNewDebtFriend(e.target.value)}
+                    required
+                  />
+                  <PixelInput
+                    label="Valor (R$)"
+                    inputMode="decimal"
+                    placeholder="0,00"
+                    value={newDebtAmount}
+                    onChange={(e) => setNewDebtAmount(e.target.value)}
+                    required
+                  />
+                </div>
+                <PixelInput
+                  label="Descrição"
+                  placeholder="Ex.: Pizza sexta, Uber rolê"
+                  value={newDebtDesc}
+                  onChange={(e) => setNewDebtDesc(e.target.value)}
+                />
+                <div className="flex items-center gap-2">
+                  <PixelButton
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setShowNewDebtForm(false)}
+                  >
+                    Cancelar
+                  </PixelButton>
+                  <PixelButton
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    icon="check"
+                    fullWidth
+                    loading={savingDebt}
+                  >
+                    Registrar cobrança
+                  </PixelButton>
+                </div>
+              </form>
+            )}
+
+            {orderedSharedDebts.length === 0 ? (
+              <p
+                className="text-xs text-center py-2"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                Rachou um rolê ou pediu comida junto? Registre aqui para não
+                esquecer de cobrar!
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {orderedSharedDebts.map((debt) => {
+                  const isPaid = debt.status === "paid";
+                  return (
+                    <div
+                      key={debt.id}
+                      className="flex items-center justify-between gap-2 p-2.5"
+                      style={{
+                        backgroundColor: isPaid
+                          ? "color-mix(in srgb, var(--fin-income-color) 10%, var(--fin-surface))"
+                          : "var(--fin-surface-alt)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <p
+                            className="text-xs font-bold truncate"
+                            style={{
+                              textDecoration: isPaid ? "line-through" : "none",
+                              opacity: isPaid ? 0.7 : 1,
+                            }}
+                          >
+                            {debt.friend_name}
+                          </p>
+                          <span
+                            className="text-xs font-bold tabular-nums shrink-0"
+                            style={{
+                              color: isPaid
+                                ? "var(--fin-text-muted)"
+                                : "var(--fin-income-color)",
+                            }}
+                          >
+                            {formatBRL(debt.amount_cents, { hide })}
+                          </span>
+                        </div>
+                        <p
+                          className="text-[11px] truncate"
+                          style={{ color: "var(--fin-text-muted)" }}
+                        >
+                          {debt.description}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <PixelButton
+                          size="sm"
+                          variant={isPaid ? "secondary" : "primary"}
+                          icon="check"
+                          onClick={() => void toggleSharedDebtPaid(debt.id)}
+                        >
+                          {isPaid ? "Pago" : "Recebido!"}
+                        </PixelButton>
+                        <PixelButton
+                          size="sm"
+                          variant="danger"
+                          icon="trash"
+                          aria-label={`Remover cobrança de ${debt.friend_name}`}
+                          onClick={() => void deleteSharedDebt(debt.id)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </PixelCard>
+
       {/* Unified Transaction List Grouped by Date */}
       {groupedByDate.length === 0 ? (
         state.transactions.length === 0 && state.bankConnections.length > 0 ? (
@@ -883,6 +1509,7 @@ export default function ExtratoPage() {
               </p>
             </div>
             {(search ||
+              periodFilter !== "all" ||
               activeChip !== "all" ||
               selectedAccountId !== "all" ||
               selectedCategoryId !== "all") && (
@@ -892,6 +1519,7 @@ export default function ExtratoPage() {
                 icon="refresh"
                 onClick={() => {
                   setSearch("");
+                  setPeriodFilter("all");
                   setActiveChip("all");
                   setSelectedAccountId("all");
                   setSelectedCategoryId("all");
@@ -1295,13 +1923,93 @@ export default function ExtratoPage() {
                   </label>
 
                   {editAlwaysRule && (
-                    <PixelInput
-                      label="Quando a descrição do banco contiver:"
-                      value={editRulePattern}
-                      onChange={(e) => setEditRulePattern(e.target.value)}
-                      placeholder="Ex.: UBER, IFOOD, SPOTIFY"
-                      required
-                    />
+                    <div className="space-y-2">
+                      <PixelInput
+                        label="Quando a descrição do banco contiver:"
+                        value={editRulePattern}
+                        onChange={(e) => setEditRulePattern(e.target.value)}
+                        placeholder="Ex.: UBER, IFOOD, SPOTIFY"
+                        required
+                      />
+                      {editRulePattern.trim().length > 0 && (
+                        <PixelButton
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          icon="sparkle"
+                          fullWidth
+                          loading={applyingBatchRule}
+                          onClick={() => void handleBatchApplyRule()}
+                        >
+                          Aplicar em todas parecidas
+                        </PixelButton>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Rachar Conta (Quem me deve) inline action */}
+                <div
+                  className="p-3 space-y-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold flex items-center gap-1.5">
+                      <PixelIcon name="wallet" size={14} />
+                      <span>Rachar Conta (Quem me deve)</span>
+                    </span>
+                    <PixelButton
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      icon={modalSplitFriendOpen ? "x" : "plus"}
+                      onClick={() =>
+                        setModalSplitFriendOpen((prev) => !prev)
+                      }
+                    >
+                      {modalSplitFriendOpen ? "Fechar" : "Cobrar amigo"}
+                    </PixelButton>
+                  </div>
+
+                  {modalSplitFriendOpen && (
+                    <div className="space-y-2 pt-1">
+                      <div className="grid grid-cols-2 gap-2">
+                        <PixelInput
+                          label="Amigo"
+                          placeholder="Ex.: Lucas"
+                          value={modalFriendName}
+                          onChange={(e) => setModalFriendName(e.target.value)}
+                        />
+                        <PixelInput
+                          label="Quanto deve (R$)"
+                          inputMode="decimal"
+                          placeholder="0,00"
+                          value={modalFriendAmount}
+                          onChange={(e) =>
+                            setModalFriendAmount(e.target.value)
+                          }
+                        />
+                      </div>
+                      <PixelButton
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        icon="check"
+                        fullWidth
+                        loading={savingModalDebt}
+                        disabled={
+                          !modalFriendName.trim() ||
+                          Math.abs(parseBRLToCents(modalFriendAmount)) <= 0
+                        }
+                        onClick={(e) => void handleSaveModalSharedDebt(e)}
+                      >
+                        Adicionar em &quot;Quem me deve?&quot;
+                      </PixelButton>
+                    </div>
                   )}
                 </div>
 

@@ -4,6 +4,9 @@ import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import clsx from "clsx";
 import { useFinance } from "@/lib/store/FinanceContext";
+import { useTheme } from "@/components/theme/ThemeProvider";
+import { getAppCopy } from "@/lib/domain/copy-mode";
+import { detectSubscriptions } from "@/lib/domain/analytics-6m";
 import {
   applyBudgetTemplate,
   autoMatchBillPayment,
@@ -43,6 +46,7 @@ import { PixelModal } from "@/components/pixel/PixelModal";
 import type { Category } from "@/types/finance";
 
 type PlanSubTab = "overview" | "calendar" | "projection";
+type OverviewSectionKey = "incomes" | "bills" | "cards" | "investments" | "envelopes";
 
 const WEEKDAY_LABELS = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"] as const;
 
@@ -86,21 +90,6 @@ function getPotionColor(status: "full" | "half" | "low" | "empty"): string {
   }
 }
 
-function getPotionStatusLabel(status: "full" | "half" | "low" | "empty", isOverBudget: boolean): string {
-  if (isOverBudget) return "Estourada";
-  switch (status) {
-    case "full":
-      return "Poção Cheia";
-    case "half":
-      return "Meia Poção";
-    case "low":
-      return "Poção Baixa";
-    case "empty":
-    default:
-      return "Vazia";
-  }
-}
-
 function getHpColor(hpStatus: "healthy" | "warning" | "critical"): string {
   if (hpStatus === "healthy") return "var(--fin-income-color, #15803D)";
   if (hpStatus === "warning") return "#F59E0B";
@@ -127,12 +116,28 @@ export default function PlanoPage() {
     () => filterFinanceStateByBank(fullState, bankFilter),
     [fullState, bankFilter]
   );
+  const { tokens } = useTheme();
+  const copy = useMemo(
+    () => getAppCopy(tokens.languageMode ?? "direct"),
+    [tokens.languageMode]
+  );
 
   const hide = state.profile.privacy_mode;
   const todayISO = getCurrentDateISO();
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentMonthKey());
   const [activeTab, setActiveTab] = useState<PlanSubTab>("overview");
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<number | null>(null);
+  const [openSections, setOpenSections] = useState<Record<OverviewSectionKey, boolean>>({
+    incomes: false,
+    bills: true,
+    cards: true,
+    investments: false,
+    envelopes: false,
+  });
+
+  const toggleSection = (key: OverviewSectionKey) => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   // Modals
   const [ritualOpen, setRitualOpen] = useState(false);
@@ -521,6 +526,19 @@ export default function PlanoPage() {
       ),
     [activeBills, selectedMonth, state.transactions]
   );
+
+  const subscriptionsReport = useMemo(
+    () =>
+      detectSubscriptions({
+        transactions: state.transactions,
+        recurringBills: state.recurringBills,
+        categories: state.categories,
+        referenceMonth: selectedMonth,
+      }),
+    [selectedMonth, state.categories, state.recurringBills, state.transactions]
+  );
+
+  const isFirstTimeSetup = state.incomes.length === 0 && state.budgets.length === 0;
 
   const averageIncome3m = useMemo(() => {
     const cutoffMonth = addMonths(selectedMonth, -2);
@@ -1061,12 +1079,52 @@ export default function PlanoPage() {
         </div>
       </div>
 
+      {/* Primeira vez aqui? Shortcut Card */}
+      {isFirstTimeSetup ? (
+        <PixelCard variant="alt" padding="md" className="space-y-3">
+          <div className="flex items-start gap-2.5">
+            <span
+              className="h-10 w-10 flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: "var(--fin-primary, #EC4899)",
+                color: "var(--fin-primary-text, #111827)",
+                border: "2px solid var(--fin-border, #111827)",
+                borderRadius: "var(--fin-border-radius, 6px)",
+              }}
+            >
+              <PixelIcon name="sparkle" size={20} />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <h2
+                className="text-base font-bold leading-tight"
+                style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+              >
+                Primeira vez aqui?
+              </h2>
+              <p className="text-xs leading-relaxed" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                Você ainda não configurou rendas nem limites por categoria. Monte seu plano em
+                segundos usando a média real dos seus últimos 3 meses!
+              </p>
+            </div>
+          </div>
+          <PixelButton
+            variant="primary"
+            size="sm"
+            icon="bot"
+            fullWidth
+            onClick={() => setSmartPlanOpen(true)}
+          >
+            Montar Plano Inteligente (3m)
+          </PixelButton>
+        </PixelCard>
+      ) : null}
+
       {/* Resumo do Plano Card */}
       <PixelCard variant="hero" padding="md" className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-wider opacity-80">
-              Resumo do Plano
+              {copy.monthStatusTitle}
             </p>
             <div className="flex items-baseline gap-2 mt-0.5 flex-wrap">
               <span
@@ -1315,7 +1373,7 @@ export default function PlanoPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <PixelBar
               icon="heart"
-              label="HP do Mês (Saúde)"
+              label={copy.budgetBarLabel}
               rightLabel={`${summary.hpPercent}% • Real ${formatBRL(actualSpentCents, { hide, compact: true })}`}
               value={summary.hpPercent}
               max={100}
@@ -1325,7 +1383,7 @@ export default function PlanoPage() {
             />
             <PixelBar
               icon="sparkle"
-              label="MP das Metas & Aportes"
+              label={copy.goalsBarLabel}
               rightLabel={`${summary.mpPercent}% • Guardado ${formatBRL(actualSavedCents, { hide, compact: true })}`}
               value={summary.mpPercent}
               max={100}
@@ -1375,7 +1433,7 @@ export default function PlanoPage() {
             { label: "Faturas Cartão", value: cardInvoicesTotalCents, icon: "card" as PixelIconName, tone: "var(--fin-accent, #7C3AED)" },
             { label: "Investimentos", value: investmentsCents, icon: "gem" as PixelIconName, tone: "var(--fin-mp-color, #2563EB)" },
             { label: "Metas do Mês", value: goalsMonthlyCents, icon: "target" as PixelIconName, tone: "#D97706" },
-            { label: "Envelopes", value: envelopesTotalCents, icon: "potion" as PixelIconName, tone: "var(--fin-primary, #EC4899)" },
+            { label: copy.envelopeLabel, value: envelopesTotalCents, icon: "potion" as PixelIconName, tone: "var(--fin-primary, #EC4899)" },
           ].map((item) => (
             <div
               key={item.label}
@@ -1420,7 +1478,7 @@ export default function PlanoPage() {
               setRitualOpen(true);
             }}
           >
-            Ritual do Pagamento
+            {copy.paydayAction}
           </PixelButton>
           <PixelButton
             variant="secondary"
@@ -1488,273 +1546,308 @@ export default function PlanoPage() {
 
       {/* SUB-TAB 1: VISÃO GERAL */}
       {activeTab === "overview" ? (
-        <div className="space-y-4">
-          {/* 1. Rendas do mês */}
+        <div className="space-y-3">
+          {/* 1. Rendas (Accordion) */}
           <PixelCard padding="md" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <PixelIcon name="coin" size={20} color="var(--fin-income-color, #15803D)" />
+              <button
+                type="button"
+                aria-expanded={openSections.incomes}
+                onClick={() => toggleSection("incomes")}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-1"
+              >
+                <PixelIcon
+                  name="chevron-right"
+                  size={15}
+                  className={clsx("shrink-0 transition-transform", openSections.incomes && "rotate-90")}
+                />
+                <PixelIcon name="coin" size={18} color="var(--fin-income-color, #15803D)" className="shrink-0" />
                 <div className="min-w-0">
                   <h2
-                    className="text-base font-bold leading-tight truncate"
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
                     style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
                   >
-                    Rendas do Mês
+                    Rendas
                   </h2>
-                  <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    {plannedIncomeCents > 0 && actualIncomeMonthCents > 0
-                      ? `Planejado: ${formatBRL(plannedIncomeCents, { hide })} • Recebido no extrato: ${formatBRL(actualIncomeMonthCents, { hide })}`
-                      : usingActualIncomeFallback
-                        ? `Renda Real do Extrato: ${formatBRL(actualIncomeMonthCents, { hide })}`
-                        : `Total previsto: ${formatBRL(totalIncomeCents, { hide })}`}
+                  <p className="text-[11px] sm:text-xs tabular-nums truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {monthIncomes.length} {monthIncomes.length === 1 ? "fonte" : "fontes"} •{" "}
+                    {formatBRL(totalIncomeCents, { hide })}
                   </p>
                 </div>
-              </div>
+              </button>
               <PixelButton
                 variant="secondary"
                 size="sm"
                 icon="plus"
                 onClick={() => setIncomeModalOpen(true)}
+                className="shrink-0"
               >
                 Renda
               </PixelButton>
             </div>
 
-            {monthIncomes.length === 0 ? (
-              <div
-                className="p-4 text-center text-xs space-y-2"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                  border: "2px dashed var(--fin-border, #111827)",
-                  color: "var(--fin-text-muted, #4B5563)",
-                }}
-              >
-                {usingActualIncomeFallback ? (
-                  <>
-                    <p className="font-bold" style={{ color: "var(--fin-text, #111827)" }}>
-                      Detectamos {formatBRL(actualIncomeMonthCents, { hide })} de entradas no seu Extrato neste mês!
-                    </p>
-                    <div className="flex justify-center">
-                      <PixelButton
-                        variant="secondary"
-                        size="sm"
-                        icon="check"
-                        loading={submitting}
-                        onClick={() => void handleFixActualIncome()}
-                      >
-                        Fixar renda no Plano
-                      </PixelButton>
-                    </div>
-                  </>
-                ) : (
-                  <p>Nenhuma renda cadastrada para este mês. Adicione seu salário ou ganhos extras!</p>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {monthIncomes.map((inc) => (
-                  <div
-                    key={inc.id}
-                    className="flex items-center justify-between gap-2 p-2.5"
-                    style={{
-                      backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                      border: "2px solid var(--fin-border, #111827)",
-                      borderRadius: "var(--fin-border-radius, 6px)",
-                    }}
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold truncate">{inc.name}</p>
-                      <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                        <PixelBadge variant="muted" icon="calendar">
-                          Dia {inc.expected_day}
-                        </PixelBadge>
-                        <PixelBadge variant={inc.is_recurring ? "income" : "accent"}>
-                          {inc.is_recurring ? "Recorrente" : "Extra"}
-                        </PixelBadge>
+            {openSections.incomes ? (
+              monthIncomes.length === 0 ? (
+                <div
+                  className="p-4 text-center text-xs space-y-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px dashed var(--fin-border, #111827)",
+                    color: "var(--fin-text-muted, #4B5563)",
+                  }}
+                >
+                  {usingActualIncomeFallback ? (
+                    <>
+                      <p className="font-bold" style={{ color: "var(--fin-text, #111827)" }}>
+                        Detectamos {formatBRL(actualIncomeMonthCents, { hide })} de entradas no seu Extrato neste mês!
+                      </p>
+                      <div className="flex justify-center">
+                        <PixelButton
+                          variant="secondary"
+                          size="sm"
+                          icon="check"
+                          loading={submitting}
+                          onClick={() => void handleFixActualIncome()}
+                        >
+                          Fixar renda no Plano
+                        </PixelButton>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        className="text-sm font-bold tabular-nums"
-                        style={{ color: "var(--fin-income-color, #15803D)" }}
-                      >
-                        {formatBRL(inc.amount_cents, { hide })}
-                      </span>
-                      <PixelButton
-                        variant="ghost"
-                        size="sm"
-                        icon="trash"
-                        aria-label={`Remover renda ${inc.name}`}
-                        onClick={() => void deleteIncome(inc.id)}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </PixelCard>
-
-          {/* 2. Contas Fixas (Checklist) */}
-          <PixelCard padding="md" className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <PixelIcon name="receipt" size={20} color="var(--fin-primary, #EC4899)" />
-                <div className="min-w-0">
-                  <h2
-                    className="text-base font-bold leading-tight truncate"
-                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
-                  >
-                    Contas Fixas (Checklist)
-                  </h2>
-                  <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    {paidBillsCount}/{activeBills.length} pagas • Total {formatBRL(fixedBillsCents, { hide })}
-                  </p>
+                    </>
+                  ) : (
+                    <p>Nenhuma renda cadastrada para este mês. Adicione seu salário ou ganhos extras!</p>
+                  )}
                 </div>
-              </div>
-              <PixelButton
-                variant="secondary"
-                size="sm"
-                icon="plus"
-                onClick={() => setBillModalOpen(true)}
-              >
-                Conta
-              </PixelButton>
-            </div>
-
-            {activeBills.length === 0 ? (
-              <div
-                className="p-4 text-center text-xs"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                  border: "2px dashed var(--fin-border, #111827)",
-                  color: "var(--fin-text-muted, #4B5563)",
-                }}
-              >
-                Nenhuma conta fixa cadastrada. Cadastre aluguel, luz, internet e ganhe +5 XP ao pagar cada uma!
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {activeBills.map((bill) => {
-                  const payment = billPaymentMap.get(bill.id);
-                  const isPaid = payment?.status === "paid";
-                  const matchedTxId = autoMatchBillPayment(
-                    {
-                      name: bill.name,
-                      amountCents: bill.amount_cents,
-                      matchKeyword: bill.match_keyword,
-                    },
-                    txsForBillMatching
-                  );
-                  const category = bill.category_id ? categoryMap.get(bill.category_id) : undefined;
-
-                  return (
+              ) : (
+                <div className="space-y-2">
+                  {monthIncomes.map((inc) => (
                     <div
-                      key={bill.id}
+                      key={inc.id}
                       className="flex items-center justify-between gap-2 p-2.5"
                       style={{
-                        backgroundColor: isPaid
-                          ? "color-mix(in srgb, var(--fin-income-color, #15803D) 10%, var(--fin-surface, #FFFFFF))"
-                          : "var(--fin-surface, #FFFFFF)",
+                        backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
                         border: "2px solid var(--fin-border, #111827)",
                         borderRadius: "var(--fin-border-radius, 6px)",
                       }}
                     >
-                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void toggleBillPayment(bill.id, selectedMonth, bill.amount_cents)
-                          }
-                          aria-label={
-                            isPaid
-                              ? `Desmarcar ${bill.name} como paga`
-                              : `Marcar ${bill.name} como paga (+5 XP)`
-                          }
-                          className="min-h-[44px] min-w-[44px] -my-1 -ml-1 flex items-center justify-center shrink-0 cursor-pointer"
-                        >
-                          <span
-                            className="h-7 w-7 flex items-center justify-center"
-                            style={{
-                              backgroundColor: isPaid
-                                ? "var(--fin-income-color, #15803D)"
-                                : "var(--fin-surface-alt, #FEF3C7)",
-                              color: isPaid ? "#FFFFFF" : "var(--fin-text, #111827)",
-                              border: "2px solid var(--fin-border, #111827)",
-                            }}
-                          >
-                            {isPaid ? <PixelIcon name="check" size={16} /> : null}
-                          </span>
-                        </button>
-
-                        <div className="min-w-0 flex-1">
-                          <p
-                            className={clsx(
-                              "text-sm font-bold truncate",
-                              isPaid && "line-through opacity-75"
-                            )}
-                          >
-                            {bill.name}
-                          </p>
-                          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                            <PixelBadge variant="muted" icon="calendar">
-                              Dia {bill.due_day}
-                            </PixelBadge>
-                            {category ? (
-                              <PixelBadge variant="default" icon={category.icon as PixelIconName}>
-                                {category.name}
-                              </PixelBadge>
-                            ) : null}
-                            {matchedTxId ? (
-                              <PixelBadge variant="income" icon="sparkle">
-                                Achada no Extrato
-                              </PixelBadge>
-                            ) : null}
-                            {!isPaid ? (
-                              <PixelBadge variant="warning">+5 XP</PixelBadge>
-                            ) : null}
-                          </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold truncate">{inc.name}</p>
+                        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          <PixelBadge variant="muted" icon="calendar">
+                            Dia {inc.expected_day}
+                          </PixelBadge>
+                          <PixelBadge variant={inc.is_recurring ? "income" : "accent"}>
+                            {inc.is_recurring ? "Recorrente" : "Extra"}
+                          </PixelBadge>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        <span className="text-sm font-bold tabular-nums">
-                          {formatBRL(bill.amount_cents, { hide })}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className="text-sm font-bold tabular-nums"
+                          style={{ color: "var(--fin-income-color, #15803D)" }}
+                        >
+                          {formatBRL(inc.amount_cents, { hide })}
                         </span>
                         <PixelButton
                           variant="ghost"
                           size="sm"
                           icon="trash"
-                          aria-label={`Remover conta ${bill.name}`}
-                          onClick={() => void deleteRecurringBill(bill.id)}
+                          aria-label={`Remover renda ${inc.name}`}
+                          onClick={() => void deleteIncome(inc.id)}
                         />
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  ))}
+                </div>
+              )
+            ) : null}
           </PixelCard>
 
-          {/* 3. Faturas dos Cartões no Mês */}
+          {/* 2. Contas Fixas (Accordion - Default Open) */}
           <PixelCard padding="md" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <PixelIcon name="card" size={20} color="var(--fin-accent, #7C3AED)" />
+              <button
+                type="button"
+                aria-expanded={openSections.bills}
+                onClick={() => toggleSection("bills")}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-1"
+              >
+                <PixelIcon
+                  name="chevron-right"
+                  size={15}
+                  className={clsx("shrink-0 transition-transform", openSections.bills && "rotate-90")}
+                />
+                <PixelIcon name="receipt" size={18} color="var(--fin-primary, #EC4899)" className="shrink-0" />
                 <div className="min-w-0">
                   <h2
-                    className="text-base font-bold leading-tight truncate"
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
                     style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
                   >
-                    Faturas dos Cartões no Mês
+                    Contas Fixas
                   </h2>
-                  <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Fatura completa • Total {formatBRL(cardInvoicesTotalCents, { hide })}
+                  <p className="text-[11px] sm:text-xs tabular-nums truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {paidBillsCount}/{activeBills.length} pagas • {formatBRL(fixedBillsCents, { hide })}
                   </p>
                 </div>
-              </div>
+              </button>
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                icon="plus"
+                onClick={() => setBillModalOpen(true)}
+                className="shrink-0"
+              >
+                Conta
+              </PixelButton>
+            </div>
+
+            {openSections.bills ? (
+              activeBills.length === 0 ? (
+                <div
+                  className="p-4 text-center text-xs"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px dashed var(--fin-border, #111827)",
+                    color: "var(--fin-text-muted, #4B5563)",
+                  }}
+                >
+                  Nenhuma conta fixa cadastrada. Cadastre aluguel, luz, internet e ganhe +5 XP ao pagar cada uma!
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {activeBills.map((bill) => {
+                    const payment = billPaymentMap.get(bill.id);
+                    const isPaid = payment?.status === "paid";
+                    const matchedTxId = autoMatchBillPayment(
+                      {
+                        name: bill.name,
+                        amountCents: bill.amount_cents,
+                        matchKeyword: bill.match_keyword,
+                      },
+                      txsForBillMatching
+                    );
+                    const category = bill.category_id ? categoryMap.get(bill.category_id) : undefined;
+
+                    return (
+                      <div
+                        key={bill.id}
+                        className="flex items-center justify-between gap-2 p-2.5"
+                        style={{
+                          backgroundColor: isPaid
+                            ? "color-mix(in srgb, var(--fin-income-color, #15803D) 10%, var(--fin-surface, #FFFFFF))"
+                            : "var(--fin-surface, #FFFFFF)",
+                          border: "2px solid var(--fin-border, #111827)",
+                          borderRadius: "var(--fin-border-radius, 6px)",
+                        }}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void toggleBillPayment(bill.id, selectedMonth, bill.amount_cents)
+                            }
+                            aria-label={
+                              isPaid
+                                ? `Desmarcar ${bill.name} como paga`
+                                : `Marcar ${bill.name} como paga (+5 XP)`
+                            }
+                            className="min-h-[44px] min-w-[44px] -my-1 -ml-1 flex items-center justify-center shrink-0 cursor-pointer"
+                          >
+                            <span
+                              className="h-7 w-7 flex items-center justify-center"
+                              style={{
+                                backgroundColor: isPaid
+                                  ? "var(--fin-income-color, #15803D)"
+                                  : "var(--fin-surface-alt, #FEF3C7)",
+                                color: isPaid ? "#FFFFFF" : "var(--fin-text, #111827)",
+                                border: "2px solid var(--fin-border, #111827)",
+                              }}
+                            >
+                              {isPaid ? <PixelIcon name="check" size={16} /> : null}
+                            </span>
+                          </button>
+
+                          <div className="min-w-0 flex-1">
+                            <p
+                              className={clsx(
+                                "text-sm font-bold truncate",
+                                isPaid && "line-through opacity-75"
+                              )}
+                            >
+                              {bill.name}
+                            </p>
+                            <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                              <PixelBadge variant="muted" icon="calendar">
+                                Dia {bill.due_day}
+                              </PixelBadge>
+                              {category ? (
+                                <PixelBadge variant="default" icon={category.icon as PixelIconName}>
+                                  {category.name}
+                                </PixelBadge>
+                              ) : null}
+                              {matchedTxId ? (
+                                <PixelBadge variant="income" icon="sparkle">
+                                  Achada no Extrato
+                                </PixelBadge>
+                              ) : null}
+                              {!isPaid ? (
+                                <PixelBadge variant="warning">+5 XP</PixelBadge>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-sm font-bold tabular-nums">
+                            {formatBRL(bill.amount_cents, { hide })}
+                          </span>
+                          <PixelButton
+                            variant="ghost"
+                            size="sm"
+                            icon="trash"
+                            aria-label={`Remover conta ${bill.name}`}
+                            onClick={() => void deleteRecurringBill(bill.id)}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : null}
+          </PixelCard>
+
+          {/* 3. Faturas dos Cartões (Accordion - Default Open) */}
+          <PixelCard padding="md" className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-expanded={openSections.cards}
+                onClick={() => toggleSection("cards")}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-1"
+              >
+                <PixelIcon
+                  name="chevron-right"
+                  size={15}
+                  className={clsx("shrink-0 transition-transform", openSections.cards && "rotate-90")}
+                />
+                <PixelIcon name="card" size={18} color="var(--fin-accent, #7C3AED)" className="shrink-0" />
+                <div className="min-w-0">
+                  <h2
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
+                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                  >
+                    Faturas dos Cartões
+                  </h2>
+                  <p className="text-[11px] sm:text-xs tabular-nums truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {cardInvoicesSummary.byCard.length}{" "}
+                    {cardInvoicesSummary.byCard.length === 1 ? "cartão" : "cartões"} •{" "}
+                    {formatBRL(cardInvoicesTotalCents, { hide })}
+                  </p>
+                </div>
+              </button>
               <Link
                 href="/cartoes"
-                className="inline-flex items-center gap-1 min-h-[44px] px-3 py-2 text-xs font-bold shrink-0 pixel-press"
+                className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 text-xs font-bold shrink-0 pixel-press"
                 style={{
                   backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
                   color: "var(--fin-text, #111827)",
@@ -1762,168 +1855,510 @@ export default function PlanoPage() {
                   borderRadius: "var(--fin-border-radius, 6px)",
                 }}
               >
-                <span>Ver Cartões</span>
+                <span>Cartões</span>
                 <PixelIcon name="chevron-right" size={14} />
               </Link>
             </div>
 
-            {cardInvoicesSummary.byCard.length === 0 ? (
-              <div
-                className="p-4 text-center text-xs"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                  border: "2px dashed var(--fin-border, #111827)",
-                  color: "var(--fin-text-muted, #4B5563)",
-                }}
-              >
-                Nenhuma fatura de cartão prevista para {formatMonthLabel(selectedMonth)}.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {cardInvoicesSummary.byCard.map((cardInv) => (
-                    <div
-                      key={cardInv.cardId}
-                      className="flex items-center justify-between gap-2 p-3"
-                      style={{
-                        backgroundColor: "var(--fin-surface, #FFFFFF)",
-                        border: "2px solid var(--fin-border, #111827)",
-                        borderLeftWidth: "6px",
-                        borderLeftColor: cardInv.color || "var(--fin-accent, #7C3AED)",
-                        borderRadius: "var(--fin-border-radius, 6px)",
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold truncate">{cardInv.cardName}</p>
-                        <p className="text-[11px] truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                          {cardInv.bankName}
-                        </p>
-                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                          <PixelBadge variant="expense" icon="calendar">
-                            Vence dia {cardInv.dueDay}
-                          </PixelBadge>
-                          <PixelBadge variant="muted">
-                            {cardInv.itemCount} {cardInv.itemCount === 1 ? "item" : "itens"}
-                          </PixelBadge>
-                        </div>
-                      </div>
-                      <span
-                        className="text-base font-bold tabular-nums shrink-0"
-                        style={{ color: "var(--fin-accent, #7C3AED)" }}
-                      >
-                        {formatBRL(cardInv.totalCents, { hide })}
-                      </span>
-                    </div>
-                  ))}
+            {openSections.cards ? (
+              cardInvoicesSummary.byCard.length === 0 ? (
+                <div
+                  className="p-4 text-center text-xs"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px dashed var(--fin-border, #111827)",
+                    color: "var(--fin-text-muted, #4B5563)",
+                  }}
+                >
+                  Nenhuma fatura de cartão prevista para {formatMonthLabel(selectedMonth)}.
                 </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {cardInvoicesSummary.byCard.map((cardInv) => (
+                      <div
+                        key={cardInv.cardId}
+                        className="flex items-center justify-between gap-2 p-3"
+                        style={{
+                          backgroundColor: "var(--fin-surface, #FFFFFF)",
+                          border: "2px solid var(--fin-border, #111827)",
+                          borderLeftWidth: "6px",
+                          borderLeftColor: cardInv.color || "var(--fin-accent, #7C3AED)",
+                          borderRadius: "var(--fin-border-radius, 6px)",
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold truncate">{cardInv.cardName}</p>
+                          <p className="text-[11px] truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                            {cardInv.bankName}
+                          </p>
+                          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                            <PixelBadge variant="expense" icon="calendar">
+                              Vence dia {cardInv.dueDay}
+                            </PixelBadge>
+                            <PixelBadge variant="muted">
+                              {cardInv.itemCount} {cardInv.itemCount === 1 ? "item" : "itens"}
+                            </PixelBadge>
+                          </div>
+                        </div>
+                        <span
+                          className="text-base font-bold tabular-nums shrink-0"
+                          style={{ color: "var(--fin-accent, #7C3AED)" }}
+                        >
+                          {formatBRL(cardInv.totalCents, { hide })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
 
-                {monthInstallments.length > 0 ? (
-                  <div className="space-y-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setShowCardItems((v) => !v)}
-                      className="w-full min-h-[38px] px-3 py-1.5 flex items-center justify-between text-xs font-bold cursor-pointer"
+                  {monthInstallments.length > 0 ? (
+                    <div className="space-y-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowCardItems((v) => !v)}
+                        className="w-full min-h-[38px] px-3 py-1.5 flex items-center justify-between text-xs font-bold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                          border: "2px solid var(--fin-border, #111827)",
+                          borderRadius: "var(--fin-border-radius, 6px)",
+                        }}
+                      >
+                        <span>
+                          {showCardItems
+                            ? "Ocultar lançamentos das faturas"
+                            : `Ver lançamentos das faturas (${monthInstallments.length})`}
+                        </span>
+                        <PixelIcon name={showCardItems ? "chevron-left" : "chevron-right"} size={14} />
+                      </button>
+
+                      {showCardItems ? (
+                        <div className="space-y-1.5">
+                          {monthInstallments.map((inst) => {
+                            const purchase = purchaseMap.get(inst.purchase_id);
+                            const card = cardMap.get(inst.card_id);
+                            return (
+                              <div
+                                key={inst.id}
+                                className="flex items-center justify-between gap-2 p-2.5"
+                                style={{
+                                  backgroundColor: "var(--fin-surface, #FFFFFF)",
+                                  border: "2px solid var(--fin-border, #111827)",
+                                  borderRadius: "var(--fin-border-radius, 6px)",
+                                }}
+                              >
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold truncate">
+                                    {purchase?.user_label ?? "Compra no cartão"}
+                                  </p>
+                                  <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                    <PixelBadge variant="accent" icon="card">
+                                      {card?.name ?? "Cartão"}
+                                    </PixelBadge>
+                                    <PixelBadge variant="muted">
+                                      {inst.total_installments > 1
+                                        ? `Parcela ${inst.installment_number}/${inst.total_installments}`
+                                        : "À vista"}
+                                    </PixelBadge>
+                                    <PixelBadge
+                                      variant={
+                                        inst.status === "paid"
+                                          ? "income"
+                                          : inst.status === "reconciled"
+                                            ? "warning"
+                                            : "default"
+                                      }
+                                    >
+                                      {inst.status === "paid"
+                                        ? "Paga"
+                                        : inst.status === "reconciled"
+                                          ? "Conciliada"
+                                          : "Aberta"}
+                                    </PixelBadge>
+                                  </div>
+                                </div>
+                                <span className="text-xs font-bold tabular-nums shrink-0">
+                                  {formatBRL(inst.amount_cents, { hide })}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              )
+            ) : null}
+          </PixelCard>
+
+          {/* 4. Investimentos (Accordion) */}
+          <PixelCard padding="md" className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-expanded={openSections.investments}
+                onClick={() => toggleSection("investments")}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-1"
+              >
+                <PixelIcon
+                  name="chevron-right"
+                  size={15}
+                  className={clsx("shrink-0 transition-transform", openSections.investments && "rotate-90")}
+                />
+                <PixelIcon name="gem" size={18} color="var(--fin-mp-color, #2563EB)" className="shrink-0" />
+                <div className="min-w-0">
+                  <h2
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
+                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                  >
+                    Investimentos
+                  </h2>
+                  <p className="text-[11px] sm:text-xs tabular-nums truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {activeInvestments.length} {activeInvestments.length === 1 ? "plano" : "planos"} •{" "}
+                    {formatBRL(investmentsCents, { hide })}/mês
+                  </p>
+                </div>
+              </button>
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                icon="plus"
+                onClick={() => setInvestModalOpen(true)}
+                className="shrink-0"
+              >
+                Investir
+              </PixelButton>
+            </div>
+
+            {openSections.investments ? (
+              activeInvestments.length === 0 ? (
+                <div
+                  className="p-4 text-center text-xs"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px dashed var(--fin-border, #111827)",
+                    color: "var(--fin-text-muted, #4B5563)",
+                  }}
+                >
+                  Nenhum plano de investimento ainda. Ex.: &quot;Tesouro Selic R$ 500/mês&quot;.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {activeInvestments.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex items-center justify-between gap-2 p-2.5"
                       style={{
                         backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
                         border: "2px solid var(--fin-border, #111827)",
                         borderRadius: "var(--fin-border-radius, 6px)",
                       }}
                     >
-                      <span>
-                        {showCardItems
-                          ? "Ocultar lançamentos das faturas"
-                          : `Ver lançamentos das faturas (${monthInstallments.length})`}
-                      </span>
-                      <PixelIcon name={showCardItems ? "chevron-left" : "chevron-right"} size={14} />
-                    </button>
-
-                    {showCardItems ? (
-                      <div className="space-y-1.5">
-                        {monthInstallments.map((inst) => {
-                          const purchase = purchaseMap.get(inst.purchase_id);
-                          const card = cardMap.get(inst.card_id);
-                          return (
-                            <div
-                              key={inst.id}
-                              className="flex items-center justify-between gap-2 p-2.5"
-                              style={{
-                                backgroundColor: "var(--fin-surface, #FFFFFF)",
-                                border: "2px solid var(--fin-border, #111827)",
-                                borderRadius: "var(--fin-border-radius, 6px)",
-                              }}
-                            >
-                              <div className="min-w-0">
-                                <p className="text-xs font-bold truncate">
-                                  {purchase?.user_label ?? "Compra no cartão"}
-                                </p>
-                                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                                  <PixelBadge variant="accent" icon="card">
-                                    {card?.name ?? "Cartão"}
-                                  </PixelBadge>
-                                  <PixelBadge variant="muted">
-                                    {inst.total_installments > 1
-                                      ? `Parcela ${inst.installment_number}/${inst.total_installments}`
-                                      : "À vista"}
-                                  </PixelBadge>
-                                  <PixelBadge
-                                    variant={
-                                      inst.status === "paid"
-                                        ? "income"
-                                        : inst.status === "reconciled"
-                                          ? "warning"
-                                          : "default"
-                                    }
-                                  >
-                                    {inst.status === "paid"
-                                      ? "Paga"
-                                      : inst.status === "reconciled"
-                                        ? "Conciliada"
-                                        : "Aberta"}
-                                  </PixelBadge>
-                                </div>
-                              </div>
-                              <span className="text-xs font-bold tabular-nums shrink-0">
-                                {formatBRL(inst.amount_cents, { hide })}
-                              </span>
-                            </div>
-                          );
-                        })}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="h-9 w-9 flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: "var(--fin-surface, #FFFFFF)",
+                            border: "2px solid var(--fin-border, #111827)",
+                          }}
+                        >
+                          <PixelIcon
+                            name={inv.sprite as PixelIconName}
+                            size={18}
+                            color="var(--fin-mp-color, #2563EB)"
+                          />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold truncate">{inv.name}</p>
+                          {totalIncomeCents > 0 ? (
+                            <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                              {Math.round((inv.monthly_target_cents / totalIncomeCents) * 100)}% da renda
+                            </p>
+                          ) : null}
+                        </div>
                       </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span
+                          className="text-sm font-bold tabular-nums"
+                          style={{ color: "var(--fin-mp-color, #2563EB)" }}
+                        >
+                          {formatBRL(inv.monthly_target_cents, { hide })}
+                        </span>
+                        <PixelButton
+                          variant="ghost"
+                          size="sm"
+                          icon="trash"
+                          aria-label={`Remover investimento ${inv.name}`}
+                          onClick={() => void deleteInvestmentPlan(inv.id)}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : null}
           </PixelCard>
 
-          {/* 4. Investimentos Mensais */}
+          {/* 5. Limites por Categoria / Envelopes (Accordion) */}
           <PixelCard padding="md" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <PixelIcon name="gem" size={20} color="var(--fin-mp-color, #2563EB)" />
+              <button
+                type="button"
+                aria-expanded={openSections.envelopes}
+                onClick={() => toggleSection("envelopes")}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-1"
+              >
+                <PixelIcon
+                  name="chevron-right"
+                  size={15}
+                  className={clsx("shrink-0 transition-transform", openSections.envelopes && "rotate-90")}
+                />
+                <PixelIcon name="potion" size={18} color="var(--fin-primary, #EC4899)" className="shrink-0" />
                 <div className="min-w-0">
                   <h2
-                    className="text-base font-bold leading-tight truncate"
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
                     style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
                   >
-                    Investimentos Mensais
+                    {copy.envelopeLabel}
                   </h2>
-                  <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Aporte planejado: {formatBRL(investmentsCents, { hide })}/mês
+                  <p className="text-[11px] sm:text-xs tabular-nums truncate" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    {monthBudgets.length} {monthBudgets.length === 1 ? "limite" : "limites"} •{" "}
+                    {formatBRL(envelopesTotalCents, { hide })}
                   </p>
                 </div>
-              </div>
+              </button>
               <PixelButton
-                variant="secondary"
+                variant="primary"
                 size="sm"
                 icon="plus"
-                onClick={() => setInvestModalOpen(true)}
+                onClick={() => openEnvelopeEditor()}
+                className="shrink-0"
               >
-                Investir
+                Limite
               </PixelButton>
             </div>
 
-            {activeInvestments.length === 0 ? (
+            {openSections.envelopes ? (
+              <div className="space-y-3">
+                {monthBudgets.length === 0 ? (
+                  <div
+                    className="p-4 text-center text-xs space-y-2"
+                    style={{
+                      backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                      border: "2px dashed var(--fin-border, #111827)",
+                      color: "var(--fin-text-muted, #4B5563)",
+                    }}
+                  >
+                    <p>Nenhum limite configurado para {formatMonthLabel(selectedMonth)}.</p>
+                    <p>Use &quot;Modelos&quot; (50/30/20 ou Base Zero) ou configure manualmente!</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {monthBudgets.map((env) => {
+                      const category = categoryMap.get(env.category_id);
+                      const spentCents = spentByCategory.get(env.category_id) ?? 0;
+                      const potion = calculateEnvelopePotion(env.limit_cents, spentCents);
+                      const potionColor = getPotionColor(potion.status);
+                      const statusLabel = potion.isOverBudget
+                        ? copy.envelopeStatus.empty
+                        : copy.envelopeStatus[potion.status];
+
+                      return (
+                        <div
+                          key={env.id}
+                          className="p-3 space-y-2"
+                          style={{
+                            backgroundColor: "var(--fin-surface, #FFFFFF)",
+                            border: "2px solid var(--fin-border, #111827)",
+                            borderRadius: "var(--fin-border-radius, 6px)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="h-8 w-8 flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                                  border: "2px solid var(--fin-border, #111827)",
+                                }}
+                              >
+                                <PixelIcon
+                                  name={(category?.icon as PixelIconName) ?? "potion"}
+                                  size={16}
+                                  color={category?.color ?? potionColor}
+                                />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold truncate">
+                                  {category?.name ?? "Categoria"}
+                                </p>
+                                <PixelBadge
+                                  variant={
+                                    potion.isOverBudget
+                                      ? "expense"
+                                      : potion.status === "low"
+                                        ? "warning"
+                                        : potion.status === "full"
+                                          ? "income"
+                                          : "accent"
+                                  }
+                                >
+                                  {statusLabel}
+                                </PixelBadge>
+                              </div>
+                            </div>
+
+                            <PixelButton
+                              variant="ghost"
+                              size="sm"
+                              icon="edit"
+                              aria-label={`Editar limite ${category?.name ?? ""}`}
+                              onClick={() => openEnvelopeEditor(env.category_id, env.limit_cents)}
+                            />
+                          </div>
+
+                          <PixelBar
+                            icon="potion"
+                            label={`Resta ${potion.fillPercent}%`}
+                            rightLabel={`${formatBRL(spentCents, { hide })} / ${formatBRL(env.limit_cents, { hide })}`}
+                            value={potion.fillPercent}
+                            max={100}
+                            color={potionColor}
+                            pulse={potion.isOverBudget || potion.status === "low"}
+                            segments={8}
+                          />
+
+                          <p
+                            className="text-[11px] font-semibold tabular-nums"
+                            style={{
+                              color: potion.isOverBudget
+                                ? "var(--fin-expense-color, #B91C1C)"
+                                : "var(--fin-text-muted, #4B5563)",
+                            }}
+                          >
+                            {potion.isOverBudget
+                              ? `Estourou ${formatBRL(Math.abs(potion.remainingCents), { hide })} acima do limite`
+                              : `Disponível: ${formatBRL(potion.remainingCents, { hide })}`}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Unbudgeted Real Spending Categories */}
+                {unbudgetedCategories.length > 0 ? (
+                  <div
+                    className="p-3 space-y-2.5"
+                    style={{
+                      backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                      border: "2px dashed var(--fin-border, #111827)",
+                      borderRadius: "var(--fin-border-radius, 6px)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        <PixelIcon name="alert" size={15} color="#D97706" />
+                        <p className="text-xs font-bold">
+                          Gastos reais sem limite neste mês ({unbudgetedCategories.length})
+                        </p>
+                      </div>
+                      <span className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                        Detectado no Extrato
+                      </span>
+                    </div>
+
+                    <div className="space-y-2">
+                      {unbudgetedCategories.map((item) => (
+                        <div
+                          key={item.category.id}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5"
+                          style={{
+                            backgroundColor: "var(--fin-surface, #FFFFFF)",
+                            border: "2px solid var(--fin-border, #111827)",
+                            borderRadius: "var(--fin-border-radius, 6px)",
+                          }}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-8 w-8 flex items-center justify-center shrink-0"
+                              style={{
+                                backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                                border: "2px solid var(--fin-border, #111827)",
+                              }}
+                            >
+                              <PixelIcon
+                                name={(item.category.icon as PixelIconName) ?? "tag"}
+                                size={15}
+                                color={item.category.color}
+                              />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold truncate">{item.category.name}</p>
+                              <p className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                                Gasto real: {formatBRL(item.spentCents, { hide })} • Média 3m:{" "}
+                                {formatBRL(item.average3mCents, { hide })}
+                              </p>
+                            </div>
+                          </div>
+
+                          <PixelButton
+                            variant="secondary"
+                            size="sm"
+                            icon="plus"
+                            loading={submitting}
+                            onClick={() =>
+                              void handleQuickCreateEnvelope(
+                                item.category.id,
+                                item.suggestedLimitCents
+                              )
+                            }
+                            className="shrink-0"
+                          >
+                            Criar limite (média 3m)
+                          </PixelButton>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </PixelCard>
+
+          {/* 6. Caçador de Assinaturas */}
+          <PixelCard padding="md" className="space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className="h-9 w-9 flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px solid var(--fin-border, #111827)",
+                    borderRadius: "var(--fin-border-radius, 6px)",
+                  }}
+                >
+                  <PixelIcon name="refresh" size={18} color="var(--fin-accent, #7C3AED)" />
+                </span>
+                <div className="min-w-0">
+                  <h2
+                    className="text-sm sm:text-base font-bold leading-tight truncate"
+                    style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
+                  >
+                    Caçador de Assinaturas
+                  </h2>
+                  <p className="text-[11px] sm:text-xs" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    Serviços recorrentes detectados nos últimos 6 meses
+                  </p>
+                </div>
+              </div>
+              <PixelBadge variant={subscriptionsReport.items.length > 0 ? "accent" : "muted"}>
+                {subscriptionsReport.items.length}{" "}
+                {subscriptionsReport.items.length === 1 ? "ativa" : "ativas"}
+              </PixelBadge>
+            </div>
+
+            {subscriptionsReport.items.length === 0 ? (
               <div
                 className="p-4 text-center text-xs"
                 style={{
@@ -1932,270 +2367,72 @@ export default function PlanoPage() {
                   color: "var(--fin-text-muted, #4B5563)",
                 }}
               >
-                Nenhum plano de investimento ainda. Ex.: &quot;Tesouro Selic R$ 500/mês&quot;.
+                Nenhuma assinatura recorrente detectada ainda. Quando streaming, apps ou clubes
+                aparecerem no seu extrato, mostramos o custo mensal e anual aqui.
               </div>
             ) : (
-              <div className="space-y-2">
-                {activeInvestments.map((inv) => (
-                  <div
-                    key={inv.id}
-                    className="flex items-center justify-between gap-2 p-2.5"
-                    style={{
-                      backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                      border: "2px solid var(--fin-border, #111827)",
-                      borderRadius: "var(--fin-border-radius, 6px)",
-                    }}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="h-9 w-9 flex items-center justify-center shrink-0"
-                        style={{
-                          backgroundColor: "var(--fin-surface, #FFFFFF)",
-                          border: "2px solid var(--fin-border, #111827)",
-                        }}
-                      >
-                        <PixelIcon
-                          name={inv.sprite as PixelIconName}
-                          size={18}
-                          color="var(--fin-mp-color, #2563EB)"
-                        />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold truncate">{inv.name}</p>
-                        {totalIncomeCents > 0 ? (
-                          <p className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                            {Math.round((inv.monthly_target_cents / totalIncomeCents) * 100)}% da renda
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span
-                        className="text-sm font-bold tabular-nums"
-                        style={{ color: "var(--fin-mp-color, #2563EB)" }}
-                      >
-                        {formatBRL(inv.monthly_target_cents, { hide })}
-                      </span>
-                      <PixelButton
-                        variant="ghost"
-                        size="sm"
-                        icon="trash"
-                        aria-label={`Remover investimento ${inv.name}`}
-                        onClick={() => void deleteInvestmentPlan(inv.id)}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </PixelCard>
-
-          {/* 5. Envelopes (Poções por Categoria) */}
-          <PixelCard padding="md" className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <PixelIcon name="potion" size={20} color="var(--fin-primary, #EC4899)" />
-                <div className="min-w-0">
-                  <h2
-                    className="text-base font-bold leading-tight truncate"
+              <div className="space-y-3">
+                {/* Monthly = Annual summary callout */}
+                <div
+                  className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
+                    border: "2px solid var(--fin-border, #111827)",
+                    borderRadius: "var(--fin-border-radius, 6px)",
+                  }}
+                >
+                  <span className="text-xs font-bold uppercase tracking-wide" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                    Impacto total das assinaturas
+                  </span>
+                  <p
+                    className="text-sm sm:text-base font-bold tabular-nums"
                     style={{ fontFamily: "var(--fin-font-heading, monospace)" }}
                   >
-                    Envelopes (Poções)
-                  </h2>
-                  <p className="text-xs tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    As poções esvaziam conforme você gasta na categoria.
+                    <span style={{ color: "var(--fin-accent, #7C3AED)" }}>
+                      {formatBRL(subscriptionsReport.totalMonthlyCents, { hide })}/mês
+                    </span>{" "}
+                    ={" "}
+                    <span style={{ color: "var(--fin-expense-color, #B91C1C)" }}>
+                      {formatBRL(subscriptionsReport.totalAnnualCents, { hide })}/ano
+                    </span>
                   </p>
                 </div>
-              </div>
-              <PixelButton
-                variant="primary"
-                size="sm"
-                icon="plus"
-                onClick={() => openEnvelopeEditor()}
-              >
-                Configurar Envelope
-              </PixelButton>
-            </div>
 
-            {monthBudgets.length === 0 ? (
-              <div
-                className="p-4 text-center text-xs space-y-2"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                  border: "2px dashed var(--fin-border, #111827)",
-                  color: "var(--fin-text-muted, #4B5563)",
-                }}
-              >
-                <p>Nenhum envelope configurado para {formatMonthLabel(selectedMonth)}.</p>
-                <p>Use &quot;Modelos&quot; (50/30/20 ou Base Zero) ou configure manualmente!</p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {monthBudgets.map((env) => {
-                  const category = categoryMap.get(env.category_id);
-                  const spentCents = spentByCategory.get(env.category_id) ?? 0;
-                  const potion = calculateEnvelopePotion(env.limit_cents, spentCents);
-                  const potionColor = getPotionColor(potion.status);
-
-                  return (
-                    <div
-                      key={env.id}
-                      className="p-3 space-y-2"
-                      style={{
-                        backgroundColor: "var(--fin-surface, #FFFFFF)",
-                        border: "2px solid var(--fin-border, #111827)",
-                        borderRadius: "var(--fin-border-radius, 6px)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="h-8 w-8 flex items-center justify-center shrink-0"
-                            style={{
-                              backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                              border: "2px solid var(--fin-border, #111827)",
-                            }}
-                          >
-                            <PixelIcon
-                              name={(category?.icon as PixelIconName) ?? "potion"}
-                              size={16}
-                              color={category?.color ?? potionColor}
-                            />
-                          </span>
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold truncate">
-                              {category?.name ?? "Categoria"}
-                            </p>
-                            <PixelBadge
-                              variant={
-                                potion.isOverBudget
-                                  ? "expense"
-                                  : potion.status === "low"
-                                    ? "warning"
-                                    : potion.status === "full"
-                                      ? "income"
-                                      : "accent"
-                              }
-                            >
-                              {getPotionStatusLabel(potion.status, potion.isOverBudget)}
-                            </PixelBadge>
-                          </div>
-                        </div>
-
-                        <PixelButton
-                          variant="ghost"
-                          size="sm"
-                          icon="edit"
-                          aria-label={`Editar envelope ${category?.name ?? ""}`}
-                          onClick={() => openEnvelopeEditor(env.category_id, env.limit_cents)}
-                        />
-                      </div>
-
-                      <PixelBar
-                        icon="potion"
-                        label={`Resta ${potion.fillPercent}%`}
-                        rightLabel={`${formatBRL(spentCents, { hide })} / ${formatBRL(env.limit_cents, { hide })}`}
-                        value={potion.fillPercent}
-                        max={100}
-                        color={potionColor}
-                        pulse={potion.isOverBudget || potion.status === "low"}
-                        segments={8}
-                      />
-
-                      <p
-                        className="text-[11px] font-semibold tabular-nums"
-                        style={{
-                          color: potion.isOverBudget
-                            ? "var(--fin-expense-color, #B91C1C)"
-                            : "var(--fin-text-muted, #4B5563)",
-                        }}
-                      >
-                        {potion.isOverBudget
-                          ? `Estourou ${formatBRL(Math.abs(potion.remainingCents), { hide })} acima do limite`
-                          : `Disponível na poção: ${formatBRL(potion.remainingCents, { hide })}`}
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Unbudgeted Real Spending Categories */}
-            {unbudgetedCategories.length > 0 ? (
-              <div
-                className="p-3 space-y-2.5"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                  border: "2px dashed var(--fin-border, #111827)",
-                  borderRadius: "var(--fin-border-radius, 6px)",
-                }}
-              >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-1.5">
-                    <PixelIcon name="alert" size={15} color="#D97706" />
-                    <p className="text-xs font-bold">
-                      Gastos reais sem envelope neste mês ({unbudgetedCategories.length})
-                    </p>
-                  </div>
-                  <span className="text-[11px]" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                    Detectado no Extrato
-                  </span>
-                </div>
-
+                {/* Detected subscriptions list */}
                 <div className="space-y-2">
-                  {unbudgetedCategories.map((item) => (
+                  {subscriptionsReport.items.map((sub) => (
                     <div
-                      key={item.category.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5"
+                      key={sub.key}
+                      className="flex items-center justify-between gap-2 p-2.5"
                       style={{
                         backgroundColor: "var(--fin-surface, #FFFFFF)",
                         border: "2px solid var(--fin-border, #111827)",
                         borderRadius: "var(--fin-border-radius, 6px)",
                       }}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="h-8 w-8 flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: "var(--fin-surface-alt, #FEF3C7)",
-                            border: "2px solid var(--fin-border, #111827)",
-                          }}
-                        >
-                          <PixelIcon
-                            name={(item.category.icon as PixelIconName) ?? "tag"}
-                            size={15}
-                            color={item.category.color}
-                          />
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold truncate">{item.category.name}</p>
-                          <p className="text-[11px] tabular-nums" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
-                            Gasto real: {formatBRL(item.spentCents, { hide })} • Média 3m:{" "}
-                            {formatBRL(item.average3mCents, { hide })}
-                          </p>
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-bold truncate">{sub.name}</p>
+                        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          <PixelBadge variant={sub.source === "bill" ? "default" : "accent"}>
+                            {sub.source === "bill"
+                              ? "Conta fixa"
+                              : `Detectada (${sub.monthsDetected}m)`}
+                          </PixelBadge>
                         </div>
                       </div>
-
-                      <PixelButton
-                        variant="secondary"
-                        size="sm"
-                        icon="plus"
-                        loading={submitting}
-                        onClick={() =>
-                          void handleQuickCreateEnvelope(
-                            item.category.id,
-                            item.suggestedLimitCents
-                          )
-                        }
-                        className="shrink-0"
-                      >
-                        Criar limite (média 3m)
-                      </PixelButton>
+                      <div className="text-right shrink-0 tabular-nums">
+                        <p className="text-xs sm:text-sm font-bold">
+                          {formatBRL(sub.monthlyCents, { hide })}/mês
+                        </p>
+                        <p className="text-[11px] font-semibold" style={{ color: "var(--fin-text-muted, #4B5563)" }}>
+                          {formatBRL(sub.annualCents, { hide })}/ano
+                        </p>
+                      </div>
                     </div>
                   ))}
                 </div>
               </div>
-            ) : null}
+            )}
           </PixelCard>
         </div>
       ) : null}
@@ -2490,11 +2727,11 @@ export default function PlanoPage() {
         </div>
       ) : null}
 
-      {/* MODAL: RITUAL DO PAGAMENTO */}
+      {/* MODAL: RITUAL DO PAGAMENTO / DISTRIBUIR SALÁRIO */}
       <PixelModal
         open={ritualOpen}
         onClose={() => setRitualOpen(false)}
-        title="Ritual do Pagamento"
+        title={copy.paydayAction}
         subtitle={`Distribua ${formatBRL(totalIncomeCents, { hide })} em 5 passos e ganhe +30 XP!`}
         icon="sparkle"
         footer={

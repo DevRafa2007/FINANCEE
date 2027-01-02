@@ -44,7 +44,20 @@ export default function ConfigPage() {
     signOut,
     pushToast,
   } = useFinance();
-  const { tokens, themeName, playSfx } = useTheme();
+  const { tokens, themeName, setTokens, playSfx } = useTheme();
+  const currentLanguageMode = tokens.languageMode ?? "direct";
+
+  const handleLanguageModeChange = (mode: "direct" | "rpg") => {
+    setTokens({ ...tokens, languageMode: mode }, themeName);
+    playSfx("click");
+    pushToast({
+      message:
+        mode === "direct"
+          ? "Modo Português Direto ativado!"
+          : "Modo RPG Clássico ativado!",
+      variant: "success",
+    });
+  };
 
   const [displayNameDraft, setDisplayNameDraft] = useState(state.profile.display_name);
   const [savingName, setSavingName] = useState(false);
@@ -261,6 +274,92 @@ export default function ConfigPage() {
           >
             Sair da Conta
           </PixelButton>
+        </div>
+      </PixelCard>
+
+      {/* Modo de Linguagem */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <PixelIcon name="scroll" size={18} />
+            <div>
+              <h2 className="font-pixel-heading text-base font-bold leading-tight">
+                Modo de Linguagem
+              </h2>
+              <p className="text-[11px] mt-0.5" style={{ color: "var(--fin-text-muted)" }}>
+                Escolha entre termos financeiros diretos ou o vocabulário RPG clássico.
+              </p>
+            </div>
+          </div>
+          <PixelBadge variant="accent">
+            {currentLanguageMode === "direct" ? "Português Direto" : "RPG Clássico"}
+          </PixelBadge>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => handleLanguageModeChange("direct")}
+            className="p-3 text-left space-y-1 cursor-pointer pixel-press"
+            style={{
+              backgroundColor:
+                currentLanguageMode === "direct"
+                  ? "var(--fin-primary)"
+                  : "var(--fin-surface-alt)",
+              color:
+                currentLanguageMode === "direct"
+                  ? "var(--fin-primary-text)"
+                  : "var(--fin-text)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+              boxShadow:
+                currentLanguageMode === "direct"
+                  ? "2px 2px 0px var(--fin-border)"
+                  : "none",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold">Português Direto</span>
+              {currentLanguageMode === "direct" ? (
+                <PixelIcon name="check" size={14} />
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-snug opacity-90 m-0">
+              Termos claros de finanças mantendo 100% do pixel art.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleLanguageModeChange("rpg")}
+            className="p-3 text-left space-y-1 cursor-pointer pixel-press"
+            style={{
+              backgroundColor:
+                currentLanguageMode === "rpg"
+                  ? "var(--fin-primary)"
+                  : "var(--fin-surface-alt)",
+              color:
+                currentLanguageMode === "rpg"
+                  ? "var(--fin-primary-text)"
+                  : "var(--fin-text)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+              boxShadow:
+                currentLanguageMode === "rpg"
+                  ? "2px 2px 0px var(--fin-border)"
+                  : "none",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold">Modo RPG Clássico</span>
+              {currentLanguageMode === "rpg" ? (
+                <PixelIcon name="check" size={14} />
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-snug opacity-90 m-0">
+              Ativa Tesouro, HP/MP, Chefão, Poções e Mochila.
+            </p>
+          </button>
         </div>
       </PixelCard>
 

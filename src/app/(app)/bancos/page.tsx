@@ -129,6 +129,7 @@ export default function BancosPage() {
     addAccount,
     updateAccountVisual,
     deleteAccount,
+    cleanupZeroPlaceholderAccounts,
     importBankTransactions,
     pushToast,
   } = useFinance();
@@ -255,6 +256,149 @@ export default function BancosPage() {
   // Bank syncing state
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
   const [syncingAll, setSyncingAll] = useState(false);
+  const [cleaningZeroAccounts, setCleaningZeroAccounts] = useState(false);
+
+  // Real-time mobile capture webhook token (Apple Pay iOS Shortcuts & Android MacroDroid)
+  const [webhookOrigin, setWebhookOrigin] = useState("");
+  const [webhookStatus, setWebhookStatus] = useState<{
+    loaded: boolean;
+    authenticated: boolean;
+    hasToken: boolean;
+    tokenPrefix: string | null;
+    lastUsedAt: string | null;
+  }>({
+    loaded: false,
+    authenticated: true,
+    hasToken: false,
+    tokenPrefix: null,
+    lastUsedAt: null,
+  });
+  const [freshWebhookToken, setFreshWebhookToken] = useState<string | null>(null);
+  const [generatingWebhook, setGeneratingWebhook] = useState(false);
+  const [revokingWebhook, setRevokingWebhook] = useState(false);
+  const [webhookError, setWebhookError] = useState("");
+  const [copiedWebhookField, setCopiedWebhookField] = useState<"token" | "url" | null>(null);
+
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      setWebhookOrigin(window.location.origin);
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetch("/api/webhooks/token");
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          hasToken?: boolean;
+          tokenPrefix?: string | null;
+          lastUsedAt?: string | null;
+        };
+        if (active) {
+          setWebhookStatus({
+            loaded: true,
+            authenticated: data.authenticated !== false,
+            hasToken: Boolean(data.hasToken),
+            tokenPrefix: data.tokenPrefix ?? null,
+            lastUsedAt: data.lastUsedAt ?? null,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [state.userId]);
+
+  const mobileCaptureUrl = webhookOrigin
+    ? `${webhookOrigin}/api/webhooks/mobile-capture`
+    : "/api/webhooks/mobile-capture";
+
+  const handleGenerateWebhookToken = async () => {
+    setWebhookError("");
+    setGeneratingWebhook(true);
+    try {
+      const res = await fetch("/api/webhooks/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ defaultAccountId: state.accounts[0]?.id ?? null }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        tokenPrefix?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        setWebhookError(data.error ?? "Não foi possível gerar o token agora.");
+        playSfx("error");
+        return;
+      }
+      setFreshWebhookToken(data.token);
+      setWebhookStatus((prev) => ({
+        ...prev,
+        loaded: true,
+        authenticated: true,
+        hasToken: true,
+        tokenPrefix: data.tokenPrefix ?? null,
+      }));
+      playSfx("chest");
+      pushToast({
+        message: data.message ?? "Token pessoal gerado! Copie agora.",
+        variant: "chest",
+      });
+    } catch {
+      setWebhookError("Falha de rede ao gerar token pessoal.");
+      playSfx("error");
+    } finally {
+      setGeneratingWebhook(false);
+    }
+  };
+
+  const handleRevokeWebhookToken = async () => {
+    setWebhookError("");
+    setRevokingWebhook(true);
+    try {
+      const res = await fetch("/api/webhooks/token", { method: "DELETE" });
+      if (!res.ok) {
+        setWebhookError("Não foi possível revogar o token.");
+        playSfx("error");
+        return;
+      }
+      setFreshWebhookToken(null);
+      setWebhookStatus((prev) => ({
+        ...prev,
+        hasToken: false,
+        tokenPrefix: null,
+        lastUsedAt: null,
+      }));
+      playSfx("click");
+      pushToast({ message: "Token de captura revogado com sucesso.", variant: "info" });
+    } catch {
+      setWebhookError("Falha de rede ao revogar token.");
+    } finally {
+      setRevokingWebhook(false);
+    }
+  };
+
+  const handleCopyWebhookValue = async (field: "token" | "url", value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedWebhookField(field);
+      playSfx("coin");
+      pushToast({
+        message: field === "token" ? "Token copiado!" : "URL do Webhook copiada!",
+        variant: "success",
+      });
+      setTimeout(() => {
+        setCopiedWebhookField((curr) => (curr === field ? null : curr));
+      }, 2400);
+    } catch {
+      pushToast({ message: "Copie manualmente no campo exibido.", variant: "warning" });
+    }
+  };
 
   // Connect bank modal
   const [connectModalOpen, setConnectModalOpen] = useState(false);
@@ -303,6 +447,26 @@ export default function BancosPage() {
     () => state.accounts.reduce((sum, acc) => sum + acc.balance_cents, 0),
     [state.accounts]
   );
+
+  const hasZeroOrDuplicateAccounts = useMemo(() => {
+    const seenKeys = new Set<string>();
+    for (const acc of state.accounts) {
+      if (acc.balance_cents === 0) return true;
+      const key = `${acc.institution_name.trim().toLowerCase()}::${acc.name.trim().toLowerCase()}`;
+      if (seenKeys.has(key)) return true;
+      seenKeys.add(key);
+    }
+    return false;
+  }, [state.accounts]);
+
+  const handleCleanupZeroAccounts = async () => {
+    setCleaningZeroAccounts(true);
+    try {
+      await cleanupZeroPlaceholderAccounts();
+    } finally {
+      setCleaningZeroAccounts(false);
+    }
+  };
 
   const activeRules = useMemo(
     () =>
@@ -1073,21 +1237,34 @@ export default function BancosPage() {
 
       {/* Minhas Contas & Patrimônio */}
       <PixelCard padding="md" className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <PixelIcon name="chest" size={18} />
             <h2 className="font-pixel-heading text-base font-bold">
               Minhas Contas & Patrimônio
             </h2>
           </div>
-          <PixelButton
-            size="sm"
-            variant="secondary"
-            icon="plus"
-            onClick={() => setAccountModalOpen(true)}
-          >
-            Conta Manual
-          </PixelButton>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {hasZeroOrDuplicateAccounts ? (
+              <PixelButton
+                size="sm"
+                variant="ghost"
+                icon="trash"
+                loading={cleaningZeroAccounts}
+                onClick={() => void handleCleanupZeroAccounts()}
+              >
+                Limpar zeradas
+              </PixelButton>
+            ) : null}
+            <PixelButton
+              size="sm"
+              variant="secondary"
+              icon="plus"
+              onClick={() => setAccountModalOpen(true)}
+            >
+              Conta Manual
+            </PixelButton>
+          </div>
         </div>
 
         {/* Total Net Worth Summary */}
@@ -1184,6 +1361,222 @@ export default function BancosPage() {
             ))}
           </div>
         )}
+      </PixelCard>
+
+      {/* Captura em Tempo Real (Apple Pay iOS & Android — Grátis) */}
+      <PixelCard padding="md" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <PixelIcon name="bolt" size={18} />
+            <h2 className="font-pixel-heading text-base font-bold leading-tight">
+              Captura em Tempo Real (Apple Pay iOS & Android — Grátis)
+            </h2>
+          </div>
+          <PixelBadge variant={webhookStatus.hasToken ? "income" : "accent"} icon={webhookStatus.hasToken ? "check" : "sparkle"}>
+            {webhookStatus.hasToken ? "Token Ativo" : "Instantâneo"}
+          </PixelBadge>
+        </div>
+
+        <p className="text-xs leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+          Registre gastos automaticamente segundos após passar o cartão no Apple Pay (Atalhos do iOS) ou receber notificação do banco no Android (MacroDroid), sem depender do atraso do Open Finance.
+        </p>
+
+        {/* Status / Token Box */}
+        <div
+          className="p-3 space-y-2.5"
+          style={{
+            backgroundColor: "var(--fin-surface-alt)",
+            border: "2px solid var(--fin-border)",
+            borderRadius: "var(--fin-border-radius)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs font-bold flex items-center gap-1.5 flex-wrap">
+                <PixelIcon name="lock" size={14} />
+                <span>
+                  {webhookStatus.hasToken
+                    ? `Token pessoal ativo: ${webhookStatus.tokenPrefix ?? "fin_wh_••••"}`
+                    : "Nenhum token pessoal gerado ainda"}
+                </span>
+              </div>
+              <div className="text-[11px]" style={{ color: "var(--fin-text-muted)" }}>
+                {webhookStatus.hasToken
+                  ? `Último uso: ${formatSyncTime(webhookStatus.lastUsedAt)}`
+                  : "Gere um token pessoal seguro para autorizar seu celular."}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <PixelButton
+                size="sm"
+                variant="primary"
+                icon="bolt"
+                loading={generatingWebhook}
+                onClick={() => void handleGenerateWebhookToken()}
+              >
+                {webhookStatus.hasToken ? "Gerar Novo Token" : "Gerar Token Pessoal"}
+              </PixelButton>
+              {webhookStatus.hasToken ? (
+                <PixelButton
+                  size="sm"
+                  variant="danger"
+                  icon="trash"
+                  loading={revokingWebhook}
+                  onClick={() => void handleRevokeWebhookToken()}
+                >
+                  Revogar Token
+                </PixelButton>
+              ) : null}
+            </div>
+          </div>
+
+          {webhookError ? (
+            <div
+              role="alert"
+              className="p-2 text-xs font-bold flex items-center gap-1.5"
+              style={{
+                backgroundColor:
+                  "color-mix(in srgb, var(--fin-expense-color) 14%, var(--fin-surface))",
+                border: "2px solid var(--fin-expense-color)",
+                borderRadius: "var(--fin-border-radius)",
+                color: "var(--fin-expense-color)",
+              }}
+            >
+              <PixelIcon name="alert" size={14} className="shrink-0" />
+              <span>{webhookError}</span>
+            </div>
+          ) : null}
+
+          {freshWebhookToken ? (
+            <div
+              className="p-2.5 space-y-2"
+              style={{
+                backgroundColor:
+                  "color-mix(in srgb, var(--fin-income-color) 12%, var(--fin-surface))",
+                border: "2px solid var(--fin-income-color)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-bold">
+                <PixelIcon name="shield" size={14} />
+                <span>Copie seu token agora — ele aparece apenas uma vez!</span>
+              </div>
+              <div
+                className="p-2 font-mono text-[11px] break-all select-all"
+                style={{
+                  backgroundColor: "var(--fin-surface)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                {freshWebhookToken}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <PixelButton
+                  fullWidth
+                  size="sm"
+                  variant="primary"
+                  icon={copiedWebhookField === "token" ? "check" : "share"}
+                  onClick={() => void handleCopyWebhookValue("token", freshWebhookToken)}
+                >
+                  {copiedWebhookField === "token" ? "Token Copiado!" : "Copiar Token"}
+                </PixelButton>
+                <PixelButton
+                  fullWidth
+                  size="sm"
+                  variant="secondary"
+                  icon={copiedWebhookField === "url" ? "check" : "share"}
+                  onClick={() => void handleCopyWebhookValue("url", mobileCaptureUrl)}
+                >
+                  {copiedWebhookField === "url" ? "URL Copiada!" : "Copiar URL do Webhook"}
+                </PixelButton>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+              <div
+                className="p-2 font-mono text-[11px] break-all flex-1"
+                style={{
+                  backgroundColor: "var(--fin-surface)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                POST {mobileCaptureUrl}
+              </div>
+              <PixelButton
+                size="sm"
+                variant="secondary"
+                icon={copiedWebhookField === "url" ? "check" : "share"}
+                onClick={() => void handleCopyWebhookValue("url", mobileCaptureUrl)}
+                className="shrink-0"
+              >
+                {copiedWebhookField === "url" ? "URL Copiada!" : "Copiar URL do Webhook"}
+              </PixelButton>
+            </div>
+          )}
+        </div>
+
+        {/* 3-Step Guide: iOS Apple Pay & Android MacroDroid */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <div
+            className="p-2.5 space-y-1.5"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="font-bold flex items-center gap-1.5">
+              <PixelIcon name="card" size={14} />
+              <span>Atalhos do iOS (Apple Pay)</span>
+            </div>
+            <ol className="list-decimal list-inside space-y-1 text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              <li>Abra o app <strong>Atalhos</strong> &rarr; <strong>Automação</strong> &rarr; <strong>Transação</strong> (Apple Pay) &rarr; Executar Imediatamente.</li>
+              <li>Adicione a ação <strong>Obter Conteúdo do URL</strong> com método <strong>POST</strong> para a URL acima.</li>
+              <li>No cabeçalho, informe <code>Authorization</code> e no corpo JSON envie <code>valor</code> e <code>estabelecimento</code> do gatilho.</li>
+            </ol>
+          </div>
+
+          <div
+            className="p-2.5 space-y-1.5"
+            style={{
+              backgroundColor: "var(--fin-surface)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div className="font-bold flex items-center gap-1.5">
+              <PixelIcon name="bolt" size={14} />
+              <span>MacroDroid (Android)</span>
+            </div>
+            <ol className="list-decimal list-inside space-y-1 text-[11px] leading-snug" style={{ color: "var(--fin-text-muted)" }}>
+              <li>Crie uma macro com gatilho <strong>Notificação Recebida</strong> dos apps do seu banco (Nubank, Inter, Itaú...).</li>
+              <li>Adicione ação <strong>Solicitação HTTP (POST)</strong> apontando para a URL do Webhook.</li>
+              <li>Configure o cabeçalho <code>Authorization</code> e o corpo JSON com valor e estabelecimento da notificação.</li>
+            </ol>
+          </div>
+        </div>
+
+        {/* Exact Header + JSON Payload Reference */}
+        <div
+          className="p-2.5 space-y-1.5 font-mono text-[11px]"
+          style={{
+            backgroundColor: "var(--fin-surface-alt)",
+            border: "2px dashed var(--fin-border)",
+            borderRadius: "var(--fin-border-radius)",
+          }}
+        >
+          <div className="font-sans text-[11px] font-bold">
+            Cabeçalho e Corpo JSON esperados:
+          </div>
+          <div className="break-all">
+            Authorization: Bearer {freshWebhookToken ?? "fin_wh_..."}
+          </div>
+          <pre className="m-0 whitespace-pre-wrap break-all">
+{`{ "valor": "45,90", "estabelecimento": "Padaria" }`}
+          </pre>
+        </div>
       </PixelCard>
 
       {/* Modal: + Conectar Novo Banco */}

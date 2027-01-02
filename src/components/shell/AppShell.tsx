@@ -11,6 +11,7 @@ import { PixelBadge } from "@/components/pixel/PixelBadge";
 import { PixelModal } from "@/components/pixel/PixelModal";
 import { QuickAddModal } from "./QuickAddModal";
 import { getFlameStage } from "@/lib/domain/gamification";
+import { getAppCopy } from "@/lib/domain/copy-mode";
 import type { NavTabKey } from "@/types/finance";
 
 export const NAV_TAB_META: Record<
@@ -33,10 +34,30 @@ const MOCHILA_ITEMS: NavTabKey[] = ["bancos", "estudio", "relatorios", "perfil",
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const { state, toasts, dismissToast, togglePrivacyMode } = useFinance();
+  const {
+    state,
+    toasts,
+    dismissToast,
+    togglePrivacyMode,
+    syncAllBankConnections,
+  } = useFinance();
   const { tokens, playSfx } = useTheme();
   const [mochilaOpen, setMochilaOpen] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [syncingBanks, setSyncingBanks] = useState(false);
+
+  const copy = getAppCopy(tokens.languageMode ?? "direct");
+
+  async function handleSyncBanks() {
+    if (syncingBanks) return;
+    playSfx("click");
+    setSyncingBanks(true);
+    try {
+      await syncAllBankConnections();
+    } finally {
+      setSyncingBanks(false);
+    }
+  }
 
   const bottomTabs = (
     state.layout.bottom_nav?.length === 5
@@ -65,16 +86,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 playSfx("click");
                 setMochilaOpen(true);
               }}
-              aria-label="Abrir Mochila e menu completo"
-              className="w-11 h-11 flex items-center justify-center shrink-0 cursor-pointer pixel-press"
+              aria-label={copy.menuAriaLabel}
+              title={copy.menuTitle}
+              className="w-10 h-10 flex items-center justify-center shrink-0 cursor-pointer pixel-press"
               style={{
                 backgroundColor: "var(--fin-surface-alt)",
+                color: "var(--fin-text)",
                 border: "2px solid var(--fin-border)",
                 borderRadius: "var(--fin-border-radius)",
                 boxShadow: "2px 2px 0px var(--fin-border)",
               }}
             >
-              <PixelMascot mascot={tokens.mascot} size={34} />
+              <PixelIcon name="menu" size={20} />
             </button>
 
             <div className="min-w-0">
@@ -108,12 +131,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          {/* RPG HUD: Flame + Coins + Privacy + Studio shortcut */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Top HUD: Flame + Coins + Sync + Privacy + Studio shortcut */}
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <Link
               href="/metas"
               aria-label={`Foguinho de ${state.streak.current_months} meses`}
-              className="h-9 px-2 flex items-center gap-1 text-xs font-bold"
+              className="h-9 px-1.5 sm:px-2 flex items-center gap-1 text-xs font-bold"
               style={{
                 backgroundColor: "var(--fin-surface-alt)",
                 border: "2px solid var(--fin-border)",
@@ -128,7 +151,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link
               href="/perfil"
               aria-label={`${state.profile.coins} moedas`}
-              className="h-9 px-2 flex items-center gap-1 text-xs font-bold"
+              className="h-9 px-1.5 sm:px-2 flex items-center gap-1 text-xs font-bold"
               style={{
                 backgroundColor: "var(--fin-surface-alt)",
                 border: "2px solid var(--fin-border)",
@@ -140,6 +163,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <span>{state.profile.coins}</span>
             </Link>
 
+            {state.bankConnections.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleSyncBanks()}
+                disabled={syncingBanks}
+                aria-label="Sincronizar bancos conectados"
+                title="Sincronizar bancos"
+                className="w-8 h-9 sm:w-9 flex items-center justify-center cursor-pointer disabled:opacity-60 pixel-press"
+                style={{
+                  backgroundColor: "var(--fin-surface-alt)",
+                  color: "var(--fin-text)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <PixelIcon
+                  name="refresh"
+                  size={15}
+                  className={syncingBanks ? "animate-spin" : undefined}
+                />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -147,7 +193,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 void togglePrivacyMode();
               }}
               aria-label={state.profile.privacy_mode ? "Mostrar valores" : "Esconder valores"}
-              className="w-9 h-9 flex items-center justify-center cursor-pointer"
+              className="w-8 h-9 sm:w-9 flex items-center justify-center cursor-pointer"
               style={{
                 backgroundColor: state.profile.privacy_mode
                   ? "var(--fin-primary)"
@@ -159,13 +205,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 borderRadius: "var(--fin-border-radius)",
               }}
             >
-              <PixelIcon name={state.profile.privacy_mode ? "eye-off" : "eye"} size={16} />
+              <PixelIcon name={state.profile.privacy_mode ? "eye-off" : "eye"} size={15} />
             </button>
 
             <Link
               href="/estudio"
               aria-label="Abrir Estúdio de Personalização"
-              className="w-9 h-9 flex items-center justify-center"
+              className="w-8 h-9 sm:w-9 flex items-center justify-center"
               style={{
                 backgroundColor: "var(--fin-secondary)",
                 color: "var(--fin-secondary-text)",
@@ -173,7 +219,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 borderRadius: "var(--fin-border-radius)",
               }}
             >
-              <PixelIcon name="palette" size={16} />
+              <PixelIcon name="palette" size={15} />
             </Link>
           </div>
         </header>
@@ -282,55 +328,98 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         )}
       </div>
 
-      {/* Menu Mochila Modal */}
+      {/* Menu Modal */}
       <PixelModal
         open={mochilaOpen}
         onClose={() => setMochilaOpen(false)}
-        title="Mochila do Jogador"
+        title={copy.menuTitle}
         subtitle={`${state.profile.display_name} • Nível ${state.profile.level} (${state.profile.title})`}
-        icon="bag"
+        icon="menu"
       >
-        <div className="space-y-2.5">
-          {MOCHILA_ITEMS.map((key) => {
-            const item = NAV_TAB_META[key];
-            return (
-              <Link
-                key={key}
-                href={item.href}
-                onClick={() => {
-                  playSfx("click");
-                  setMochilaOpen(false);
-                }}
-                className="flex items-center justify-between p-3 pixel-press"
-                style={{
-                  backgroundColor: "var(--fin-surface-alt)",
-                  border: "2px solid var(--fin-border)",
-                  borderRadius: "var(--fin-border-radius)",
-                  color: "var(--fin-text)",
-                }}
+        <div className="space-y-3">
+          {/* Mascot Profile Header */}
+          <div
+            className="flex items-center gap-3 p-3"
+            style={{
+              backgroundColor: "var(--fin-surface-alt)",
+              border: "2px solid var(--fin-border)",
+              borderRadius: "var(--fin-border-radius)",
+            }}
+          >
+            <div
+              className="w-14 h-14 shrink-0 flex items-center justify-center"
+              style={{
+                backgroundColor: "var(--fin-surface)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+                boxShadow: "2px 2px 0px var(--fin-border)",
+              }}
+            >
+              <PixelMascot mascot={tokens.mascot} size={46} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="font-pixel-heading text-sm font-bold truncate">
+                {state.profile.display_name}
+              </p>
+              <p
+                className="text-xs font-semibold truncate mt-0.5"
+                style={{ color: "var(--fin-text-muted)" }}
               >
-                <div className="flex items-center gap-3">
-                  <div
-                    className="w-10 h-10 flex items-center justify-center"
-                    style={{
-                      backgroundColor: "var(--fin-surface)",
-                      border: "2px solid var(--fin-border)",
-                      borderRadius: "var(--fin-border-radius)",
-                    }}
-                  >
-                    <PixelIcon name={item.icon} size={20} />
-                  </div>
-                  <div>
-                    <div className="font-bold text-sm">{item.label}</div>
-                    <div className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
-                      {item.description}
+                Nível {state.profile.level} • {state.profile.title}
+              </p>
+              <div className="flex items-center gap-2 mt-1">
+                <PixelBadge variant="warning" icon="coin">
+                  {state.profile.coins} moedas
+                </PixelBadge>
+                <PixelBadge variant="accent" icon="flame">
+                  {state.streak.current_months}m
+                </PixelBadge>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {MOCHILA_ITEMS.map((key) => {
+              const item = NAV_TAB_META[key];
+              return (
+                <Link
+                  key={key}
+                  href={item.href}
+                  onClick={() => {
+                    playSfx("click");
+                    setMochilaOpen(false);
+                  }}
+                  className="flex items-center justify-between p-3 pixel-press"
+                  style={{
+                    backgroundColor: "var(--fin-surface-alt)",
+                    border: "2px solid var(--fin-border)",
+                    borderRadius: "var(--fin-border-radius)",
+                    color: "var(--fin-text)",
+                  }}
+                >
+                  <div className="flex items-center gap-3">
+                    <div
+                      className="w-10 h-10 flex items-center justify-center"
+                      style={{
+                        backgroundColor: "var(--fin-surface)",
+                        border: "2px solid var(--fin-border)",
+                        borderRadius: "var(--fin-border-radius)",
+                      }}
+                    >
+                      <PixelIcon name={item.icon} size={20} />
+                    </div>
+                    <div>
+                      <div className="font-bold text-sm">{item.label}</div>
+                      <div className="text-xs" style={{ color: "var(--fin-text-muted)" }}>
+                        {item.description}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <PixelIcon name="chevron-right" size={16} />
-              </Link>
-            );
-          })}
+                  <PixelIcon name="chevron-right" size={16} />
+                </Link>
+              );
+            })}
+          </div>
         </div>
       </PixelModal>
 

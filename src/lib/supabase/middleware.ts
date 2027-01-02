@@ -1,7 +1,12 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-const PUBLIC_PATHS = ["/login", "/auth/callback", "/api/open-finance/webhook"];
+const PUBLIC_PATHS = [
+  "/login",
+  "/auth/callback",
+  "/api/open-finance/webhook",
+  "/api/webhooks/mobile-capture",
+];
 
 export async function updateSession(request: NextRequest) {
   const pathname = request.nextUrl.pathname;

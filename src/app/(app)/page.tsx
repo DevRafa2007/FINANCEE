@@ -26,11 +26,15 @@ import {
   formatMonthLabel,
   getCurrentDateISO,
   getCurrentMonthKey,
+  getDaysInMonth,
+  parseDateParts,
 } from "@/lib/domain/money";
 import { calculateMonthlyPlanSummary } from "@/lib/domain/budget";
 import { calculateGoalPlan } from "@/lib/domain/goals";
 import { getFlameStage } from "@/lib/domain/gamification";
 import { getBestPurchaseDay } from "@/lib/domain/installments";
+import { getAppCopy } from "@/lib/domain/copy-mode";
+import { calculateSafeDailySpend } from "@/lib/domain/plan-insights";
 import type { Account, Goal, Priority, WidgetKey } from "@/types/finance";
 
 const DEFAULT_WIDGET_ORDER: readonly WidgetKey[] = [
@@ -139,6 +143,10 @@ export default function HomePage() {
     [fullState, bankFilter]
   );
   const { tokens, playSfx } = useTheme();
+  const copy = useMemo(
+    () => getAppCopy(tokens.languageMode ?? "direct"),
+    [tokens.languageMode]
+  );
 
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [organizerOpen, setOrganizerOpen] = useState(false);
@@ -185,14 +193,73 @@ export default function HomePage() {
     [activeWidgets]
   );
 
-  // Core financial metrics - balances grouped by institution
-  const totalBalanceCents = useMemo(
-    () =>
-      state.accounts
-        .filter((a) => !a.is_archived)
-        .reduce((acc, item) => acc + item.balance_cents, 0),
+  // Core financial metrics - balances grouped by institution & liquidity
+  const activeAccounts = useMemo(
+    () => state.accounts.filter((a) => !a.is_archived),
     [state.accounts]
   );
+
+  const totalBalanceCents = useMemo(
+    () => activeAccounts.reduce((acc, item) => acc + item.balance_cents, 0),
+    [activeAccounts]
+  );
+
+  const freeCashBalanceCents = useMemo(
+    () =>
+      activeAccounts
+        .filter((a) => a.type === "checking" || a.type === "cash")
+        .reduce((acc, item) => acc + item.balance_cents, 0),
+    [activeAccounts]
+  );
+
+  const savedMoneyBalanceCents = useMemo(
+    () =>
+      activeAccounts
+        .filter((a) => a.type === "savings" || a.type === "investment")
+        .reduce((acc, item) => acc + item.balance_cents, 0),
+    [activeAccounts]
+  );
+
+  // Countdown to nearest expected payday from state.incomes
+  const nextPaydayInfo = useMemo(() => {
+    const relevant = state.incomes.filter(
+      (inc) => inc.is_recurring || inc.month === currentMonth
+    );
+    if (relevant.length === 0) return null;
+
+    const today = parseDateParts(todayISO);
+    const daysInCurrMonth = getDaysInMonth(today.year, today.month);
+    const nextMonthKey = addMonths(currentMonth, 1);
+    const nextMonthParts = parseDateParts(`${nextMonthKey}-01`);
+    const daysInNextMonth = getDaysInMonth(
+      nextMonthParts.year,
+      nextMonthParts.month
+    );
+
+    let best: { name: string; daysUntil: number } | null = null;
+
+    for (const inc of relevant) {
+      const clampedCurr = Math.min(Math.max(1, inc.expected_day), daysInCurrMonth);
+      let daysUntil: number;
+      if (clampedCurr >= today.day) {
+        daysUntil = clampedCurr - today.day;
+      } else if (inc.is_recurring) {
+        const clampedNext = Math.min(
+          Math.max(1, inc.expected_day),
+          daysInNextMonth
+        );
+        daysUntil = daysInCurrMonth - today.day + clampedNext;
+      } else {
+        continue;
+      }
+
+      if (!best || daysUntil < best.daysUntil) {
+        best = { name: inc.name.trim() || "Salário", daysUntil };
+      }
+    }
+
+    return best;
+  }, [currentMonth, state.incomes, todayISO]);
 
   // Group accounts by institution for separate display
   const accountsByInstitution = useMemo(
@@ -389,6 +456,20 @@ export default function HomePage() {
     state.cardInstallments,
     state.incomes,
     state.recurringBills,
+  ]);
+
+  const safeDailySpend = useMemo(() => {
+    const spendableBaseCents =
+      monthlySummary.totalIncomeCents > 0
+        ? monthlySummary.summary.freeCashCents
+        : freeCashBalanceCents;
+    return calculateSafeDailySpend(spendableBaseCents, currentMonth, todayISO);
+  }, [
+    currentMonth,
+    freeCashBalanceCents,
+    monthlySummary.summary.freeCashCents,
+    monthlySummary.totalIncomeCents,
+    todayISO,
   ]);
 
   // Next 3 recurring bills (pending first, then sorted by due_day)
@@ -810,7 +891,14 @@ export default function HomePage() {
       case "treasury": {
         const isPositiveVar = monthNetVariationCents >= 0;
         const instKeys = Object.keys(accountsByInstitution).sort();
-        
+        const paydayLabel = nextPaydayInfo
+          ? nextPaydayInfo.daysUntil === 0
+            ? `${nextPaydayInfo.name} hoje!`
+            : nextPaydayInfo.daysUntil === 1
+              ? `${nextPaydayInfo.name} amanhã`
+              : `${nextPaydayInfo.name} em ${nextPaydayInfo.daysUntil} dias`
+          : "Configure sua renda";
+
         return (
           <PixelCard key="treasury" variant="hero" padding="md" className="space-y-3">
             <div className="flex items-start justify-between gap-2">
@@ -818,7 +906,7 @@ export default function HomePage() {
                 <div className="flex items-center gap-1.5">
                   <PixelIcon name="chest" size={16} />
                   <span className="text-[11px] font-bold uppercase tracking-wider">
-                    TESOURO TOTAL
+                    {copy.netWorthLabel}
                   </span>
                 </div>
                 <p
@@ -846,13 +934,110 @@ export default function HomePage() {
                   className="text-[10px] font-bold"
                   style={{ color: "var(--fin-text-muted)" }}
                 >
-                  {state.accounts.filter((a) => !a.is_archived).length}{" "}
-                  {state.accounts.filter((a) => !a.is_archived).length === 1
-                    ? "conta"
-                    : "contas"}{" "}
-                  • {formatMonthLabel(currentMonth, true)}
+                  {activeAccounts.length}{" "}
+                  {activeAccounts.length === 1 ? "conta" : "contas"} •{" "}
+                  {formatMonthLabel(currentMonth, true)}
                 </span>
               </div>
+            </div>
+
+            {/* 2 Side-by-Side Balance Mini-Tiles: Free Cash vs Saved */}
+            <div className="grid grid-cols-2 gap-2">
+              <div
+                className="p-2.5 min-w-0"
+                style={{
+                  backgroundColor:
+                    "color-mix(in srgb, var(--fin-surface) 88%, transparent)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <PixelIcon
+                    name="wallet"
+                    size={13}
+                    color="var(--fin-income-color)"
+                  />
+                  <span
+                    className="text-[10px] font-bold uppercase tracking-wide truncate"
+                    style={{ color: "var(--fin-text-muted)" }}
+                  >
+                    {copy.freeCashLabel}
+                  </span>
+                </div>
+                <p className="text-sm font-bold tabular-nums mt-1 truncate">
+                  {formatBRL(freeCashBalanceCents, { hide })}
+                </p>
+              </div>
+
+              <div
+                className="p-2.5 min-w-0"
+                style={{
+                  backgroundColor:
+                    "color-mix(in srgb, var(--fin-surface) 88%, transparent)",
+                  border: "2px solid var(--fin-border)",
+                  borderRadius: "var(--fin-border-radius)",
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <PixelIcon
+                    name="gem"
+                    size={13}
+                    color="var(--fin-accent)"
+                  />
+                  <span
+                    className="text-[10px] font-bold uppercase tracking-wide truncate"
+                    style={{ color: "var(--fin-text-muted)" }}
+                  >
+                    {copy.savedMoneyLabel}
+                  </span>
+                </div>
+                <p className="text-sm font-bold tabular-nums mt-1 truncate">
+                  {formatBRL(savedMoneyBalanceCents, { hide })}
+                </p>
+              </div>
+            </div>
+
+            {/* Compact Info Strip: Safe Daily Spend + Next Payday Countdown */}
+            <div
+              className="px-2.5 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] font-bold"
+              style={{
+                backgroundColor:
+                  "color-mix(in srgb, var(--fin-surface) 84%, transparent)",
+                border: "2px solid var(--fin-border)",
+                borderRadius: "var(--fin-border-radius)",
+              }}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <PixelIcon
+                  name="coin"
+                  size={13}
+                  color={
+                    safeDailySpend.safeDailyCents > 0
+                      ? "var(--fin-income-color)"
+                      : "var(--fin-expense-color)"
+                  }
+                  className="shrink-0"
+                />
+                <span className="truncate tabular-nums">
+                  {safeDailySpend.safeDailyCents > 0
+                    ? `Pode gastar até ${formatBRL(
+                        safeDailySpend.safeDailyCents,
+                        { hide }
+                      )}/dia`
+                    : "Orçamento diário zerado"}
+                </span>
+              </div>
+
+              <Link
+                href="/plano"
+                onClick={() => playSfx("click")}
+                className="flex items-center gap-1.5 min-w-0 hover:underline"
+                style={{ color: "var(--fin-text-muted)" }}
+              >
+                <PixelIcon name="calendar" size={13} className="shrink-0" />
+                <span className="truncate">{paydayLabel}</span>
+              </Link>
             </div>
 
             {/* Institution breakdown */}
@@ -1292,10 +1477,10 @@ export default function HomePage() {
         const hpColor = getHpColor(summary.hpStatus);
         const hpLabelText =
           summary.hpStatus === "critical"
-            ? "HP Crítico!"
+            ? "Atenção Crítica!"
             : summary.hpStatus === "warning"
-              ? "HP em Atenção"
-              : "HP Saudável";
+              ? "Em Atenção"
+              : "Saudável";
 
         return (
           <PixelCard key="hp_month" padding="md" className="space-y-3.5">
@@ -1303,7 +1488,7 @@ export default function HomePage() {
               <div className="flex items-center gap-2 min-w-0">
                 <PixelIcon name="heart" size={18} color={hpColor} />
                 <h2 className="font-pixel-heading text-sm font-bold uppercase truncate">
-                  Status RPG do Mês
+                  {copy.monthStatusTitle}
                 </h2>
               </div>
               <PixelBadge
@@ -1324,7 +1509,7 @@ export default function HomePage() {
                 value={summary.hpPercent}
                 max={100}
                 color={hpColor}
-                label="HP do Orçamento"
+                label={copy.budgetBarLabel}
                 rightLabel={`${summary.hpPercent}% livre`}
                 icon="heart"
                 pulse={summary.hpStatus === "critical"}
@@ -1344,7 +1529,7 @@ export default function HomePage() {
                 value={summary.mpPercent}
                 max={100}
                 color="var(--fin-mp-color, #2563EB)"
-                label="MP Metas & Invest."
+                label={copy.goalsBarLabel}
                 rightLabel={`${summary.mpPercent}%`}
                 icon="gem"
                 segments={12}
@@ -1832,7 +2017,7 @@ export default function HomePage() {
 
                         <PixelBadge variant={isBoss ? "expense" : "accent"}>
                           {isBoss
-                            ? "Chefão"
+                            ? copy.debtBadge
                             : getPriorityLabel(goal.priority)}
                         </PixelBadge>
                       </div>
@@ -1917,7 +2102,7 @@ export default function HomePage() {
               fontSize: tokens.headingFont === "Press Start 2P" ? "13px" : "18px",
             }}
           >
-            Base • {formatMonthLabel(currentMonth, true)}
+            {copy.homeHeader} • {formatMonthLabel(currentMonth, true)}
           </h1>
           <p
             className="text-xs font-medium truncate"
